@@ -56,8 +56,9 @@ describe('solver hardening', () => {
     const tt = name === 'CCK'
       ? new CCKTruthTable(variables_in_constraints([constraint]))
       : new TruthTable(variables_in_constraints([constraint]))
+    // The right disjunct has an undefined term, which the evaluator flags.
     await expect(factory({ 0: ONE })(tt, { tag: 'constraint', constraint }))
-      .resolves.toEqual({ tag: 'bool-result', result: true })
+      .resolves.toEqual({ tag: 'bool-result', result: true, undefined_terms: true })
   })
 
   test('Random Search certifies a valid disjunction without evaluating its undefined branch', async () => {
@@ -92,7 +93,8 @@ describe('solver hardening', () => {
     )
     ac.abort()
     expect(await result).toBe('slow-cancelled')
-    expect(performance.now() - start).toBeLessThan(100)
+    // The slow path fires after 20 ms; it must not wait for the 200 ms cleanup.
+    expect(performance.now() - start).toBeLessThan(190)
   })
 
   test('truth tables and powers reject resource-exhausting inputs', () => {

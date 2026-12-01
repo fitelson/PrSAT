@@ -25,6 +25,7 @@
 import {
   enrich_constraints,
   constraint_to_smtlib,
+  real_expr_to_smtlib,
   translate,
   translate_constraint_or_real_expr,
   TruthTable,
@@ -252,6 +253,35 @@ const rationalize_vector_with_eliminated = (
 
 // ---------- Rational-model evaluator for use in PrSATResult.solver_output.evaluate ----------
 
+// The rational evaluators accept the same language as the solvers: integer
+// literal exponents within the magnitude and nested-expansion limits. This is
+// checked before any exact arithmetic, because an unchecked nested power can
+// produce integers too large to compute. Throws on a violation, as the Z3
+// evaluators do.
+const check_solver_language_limits = (translated: ConstraintOrRealExpr): void => {
+  if (translated.tag === 'constraint') {
+    constraint_to_smtlib(translated.constraint)
+  } else {
+    real_expr_to_smtlib(translated.real_expr)
+  }
+}
+
+// A constraint's truth value, flagged when some term of the translated input
+// is undefined in the model (a zero denominator under the selected semantics).
+const rational_bool_result = (
+  translated: ConstraintOrRealExpr,
+  value: boolean,
+  rational_assignments: Record<number, Rational>,
+): FancyEvaluatorOutput => {
+  for (const c of div0_conditions_in_constraint_or_real_expr(translated)) {
+    const defined = evaluate_constraint_rational(c, rational_assignments)
+    if (defined.tag !== 'ok' || !defined.value) {
+      return { tag: 'bool-result', result: value, undefined_terms: true }
+    }
+  }
+  return { tag: 'bool-result', result: value }
+}
+
 export const build_rational_evaluator = (
   rational_assignments: Record<number, Rational>,
 ) => async (evt_tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
@@ -265,12 +295,13 @@ export const build_rational_evaluator = (
   }
 
   const translated_c_or_re = translate_constraint_or_real_expr(evt_tt, c_or_re)
+  check_solver_language_limits(translated_c_or_re)
 
   if (translated_c_or_re.tag === 'constraint') {
     const guarded = guard_div0_conditions_in_constraint(translated_c_or_re.constraint)
     const result = evaluate_constraint_rational(guarded, rational_assignments)
     if (result.tag !== 'ok') return { tag: 'div0' }
-    return { tag: 'bool-result', result: result.value }
+    return rational_bool_result(translated_c_or_re, result.value, rational_assignments)
   }
 
   // Real-expression evaluation requires every denominator to be defined.
@@ -301,11 +332,12 @@ export const build_rational_cooper_evaluator = (
   }
 
   const translated_c_or_re = translate_constraint_or_real_expr_cooper(evt_tt, c_or_re)
+  check_solver_language_limits(translated_c_or_re)
   if (translated_c_or_re.tag === 'constraint') {
     const guarded = guard_div0_conditions_in_constraint(translated_c_or_re.constraint)
     const result = evaluate_constraint_rational(guarded, rational_assignments)
     if (result.tag !== 'ok') return { tag: 'div0' }
-    return { tag: 'bool-result', result: result.value }
+    return rational_bool_result(translated_c_or_re, result.value, rational_assignments)
   }
   const div0s = div0_conditions_in_constraint_or_real_expr(translated_c_or_re)
   for (const c of div0s) {
@@ -331,11 +363,12 @@ export const build_rational_cck_evaluator = (
   }
 
   const translated_c_or_re = translate_constraint_or_real_expr_cck(evt_tt, c_or_re)
+  check_solver_language_limits(translated_c_or_re)
   if (translated_c_or_re.tag === 'constraint') {
     const guarded = guard_div0_conditions_in_constraint(translated_c_or_re.constraint)
     const result = evaluate_constraint_rational(guarded, rational_assignments)
     if (result.tag !== 'ok') return { tag: 'div0' }
-    return { tag: 'bool-result', result: result.value }
+    return rational_bool_result(translated_c_or_re, result.value, rational_assignments)
   }
   const div0s = div0_conditions_in_constraint_or_real_expr(translated_c_or_re)
   for (const c of div0s) {
@@ -518,7 +551,8 @@ export const random_pr_sat_wrapped = async (
     throw new Error('Random search margins must be finite positive numbers.')
   }
 
-  // Reject free real variables up front — v1 limitation.
+  // Reject free real variables up front — v1 limitation. Every SAT result
+  // below therefore has no variable values (`variable_assignments: {}`).
   const vars = variables_in_constraints(constraints)
   if (vars.real.length > 0) {
     throw new Error(
@@ -579,6 +613,7 @@ export const random_pr_sat_wrapped = async (
       const result = make_result(0, {
         status: 'sat',
         state_assignments,
+        variable_assignments: {},
         evaluate: build_rational_semantic_evaluator(opts.semantics, tangent_model),
       })
       result.used_browser_equation_solver = true
@@ -623,6 +658,7 @@ export const random_pr_sat_wrapped = async (
           const result = make_result(found.attempts, {
             status: 'sat',
             state_assignments,
+            variable_assignments: {},
             evaluate: build_rational_semantic_evaluator(opts.semantics, found.assignments),
           }, found.fmin)
           result.used_browser_equation_solver = true
@@ -649,6 +685,7 @@ export const random_pr_sat_wrapped = async (
             const result = make_result(found.attempts, {
               status: 'sat',
               state_assignments,
+              variable_assignments: {},
               evaluate: build_rational_semantic_evaluator(opts.semantics, found.assignments),
             }, found.fmin)
             result.used_maple_bridge = true
@@ -666,6 +703,7 @@ export const random_pr_sat_wrapped = async (
     const result = make_result(attempt, {
       status: 'sat',
       state_assignments,
+      variable_assignments: {},
       evaluate: build_rational_semantic_evaluator(opts.semantics, assignments),
     }, fmin)
     result.rational_model = assignments

@@ -1,6 +1,6 @@
 import { Arith, Bool, Context, Expr, init, Model, Z3HighLevel, Z3LowLevel } from "z3-solver"
 import { match_s, S, spv, clause, s_to_string, default_clause } from "./s"
-import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, constraint_to_smtlib, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, translate_constraint_or_real_expr, eliminate_state_variable_index_in_constraint_or_real_expr, guard_div0_conditions_in_constraint, MAX_ABS_SOLVER_EXPONENT } from "./pr_sat"
+import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, constraint_to_smtlib, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, translate_constraint_or_real_expr, eliminate_state_variable_index_in_constraint_or_real_expr, guard_div0_conditions_in_constraint, checked_integer_exponent, real_variable_id } from "./pr_sat"
 import { ConstraintOrRealExpr, PrSat } from "./types"
 import { as_array, assert, assert_exists, assert_result, fallthrough, Res, sleep } from "./utils"
 
@@ -48,13 +48,25 @@ export const init_z3 = async (): Promise<Z3HighLevel & Z3LowLevel> => {
 //   return values
 // }
 
+// `value` is a double and can be inexact. `source` holds Z3's exact digits and
+// is present whenever `value` cannot represent the number exactly. Likewise
+// `coefficient_sources` holds exact polynomial coefficients when needed.
 export type ModelAssignmentOutput =
-  | { tag: 'literal', value: number, source?: string }  // source: exact digits when value exceeds float precision
+  | { tag: 'literal', value: number, source?: string }
   | { tag: 'negative', inner: ModelAssignmentOutput }
   | { tag: 'rational', numerator: ModelAssignmentOutput, denominator: ModelAssignmentOutput }
   | { tag: 'root-obj', index: number, a: ModelAssignmentOutput, b: ModelAssignmentOutput, c: ModelAssignmentOutput }
-  | { tag: 'generic-root-obj', index: number, degree: number, coefficients: number[] }
+  | { tag: 'generic-root-obj', index: number, degree: number, coefficients: number[], coefficient_sources?: string[] }
   | { tag: 'unknown', s: S }
+
+export const literal_text = (literal: { value: number, source?: string }): string =>
+  literal.source ?? literal.value.toString()
+
+// Exact integer coefficients of a root-obj polynomial, highest degree first.
+export const exact_coefficients = (output: { coefficients: number[], coefficient_sources?: string[] }): bigint[] =>
+  output.coefficient_sources !== undefined
+    ? output.coefficient_sources.map((c) => BigInt(c))
+    : output.coefficients.map((c) => BigInt(c))
 
 export const constraint_or_real_expr_to_smtlib = (tt: TruthTable, c_or_re: ConstraintOrRealExpr): S => {
   if (c_or_re.tag === 'constraint') {
@@ -72,7 +84,9 @@ export type FancyEvaluatorOutput =
   | { tag: 'undeclared-vars', variables: VariableLists }
   | { tag: 'div0' }
   | { tag: 'result', result: ModelAssignmentOutput }
-  | { tag: 'bool-result', result: boolean }
+  // `undefined_terms` is set when some term of the constraint is undefined in
+  // the model (a zero denominator), which is what decided or affected `result`.
+  | { tag: 'bool-result', result: boolean, undefined_terms?: true }
 
 // const constraint_contains_div0 = (c: Constraint): boolean => {
 //   const sub = constraint_contains_div0
@@ -146,6 +160,20 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
 
   const index_to_eliminate = tt.n_states() - 1  // TODO: put this in a function.
 
+  // True when some denominator anywhere in the input is zero in this model.
+  const has_undefined_term = (): boolean => {
+    for (const c of div0_conditions_in_constraint_or_real_expr(c_or_re)) {
+      const translated = translate_constraint(tt, c)
+      const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(tt.n_states(), index_to_eliminate, { tag: 'constraint', constraint: translated })
+      if (eliminated.tag !== 'constraint') throw new Error('Expected constraint after elimination')
+      const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true)  // true = model_completion to evaluate eliminated variables
+      if (result.sexpr() === 'false') {
+        return true
+      }
+    }
+    return false
+  }
+
   if (c_or_re.tag === 'constraint') {
     const translated = translate_constraint(tt, c_or_re.constraint)
     const guarded = guard_div0_conditions_in_constraint(translated)
@@ -154,27 +182,19 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
     )
     if (eliminated.tag !== 'constraint') throw new Error('Expected constraint after elimination')
     const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true)
-    return { tag: 'bool-result', result: result.sexpr() === 'true' }
+    const is_true = result.sexpr() === 'true'
+    return has_undefined_term() ? { tag: 'bool-result', result: is_true, undefined_terms: true } : { tag: 'bool-result', result: is_true }
   }
 
-  const div0_constraints = div0_conditions_in_constraint_or_real_expr(c_or_re)
-  for (const c of div0_constraints) {
-    const translated = translate_constraint(tt, c)
-    const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(tt.n_states(), index_to_eliminate, { tag: 'constraint', constraint: translated })
-    if (eliminated.tag !== 'constraint') throw new Error('Expected constraint after elimination')
-    const z3_expr = constraint_to_bool(ctx, model, eliminated.constraint)
-    const result = model.eval(z3_expr, true)  // true = model_completion to evaluate eliminated variables
-    if (result.sexpr() === 'false') {
-      // found a denominator equal to zero!
-      return { tag: 'div0' }
-    }
+  if (has_undefined_term()) {
+    // found a denominator equal to zero!
+    return { tag: 'div0' }
   }
 
   const translated_c_or_re = translate_constraint_or_real_expr(tt, c_or_re)
   const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(tt.n_states(), index_to_eliminate, translated_c_or_re)
   const to_evaluate_z3 = constraint_or_real_expr_to_z3_expr(ctx, model, eliminated)
   const output = await expr_to_assignment(ctx, model, to_evaluate_z3)
-  console.log('RESULT', output)
 
   return { tag: 'result', result: output }
 }
@@ -235,7 +255,7 @@ export const model_assignment_output_to_string = (output: ModelAssignmentOutput)
   }
 
   if (output.tag === 'literal') {
-    return (output.source ?? output.value.toString())
+    return literal_text(output)
   } else if (output.tag === 'negative') {
     return `-${wrap(output.inner)}`
   } else if (output.tag === 'rational') {
@@ -335,46 +355,47 @@ const parse_and_evaluate = (s: S): number => {
 //   ])
 // }
 
-// [number, integer]
-const parse_poly_term = (term: S): [number, number] => {
+// [coefficient, degree, exact coefficient digits]
+const parse_poly_term = (term: S): [number, number, string] => {
   const c = spv('c')
   const exp = spv('exp')
   const pi = (s: string): number => assert_result(parse_int(s))
+  type Term = [number, number, string]
   return match_s(term, [
-    clause<{ c: 'string' }, [number, number]>({ c: 'string' }, c, (m) => {
+    clause<{ c: 'string' }, Term>({ c: 'string' }, c, (m) => {
       const [is_int, as_int] = parse_int(m('c'))
       if (is_int) {
-        return [as_int, 0]
+        return [as_int, 0, m('c')]
       } else {
         // Then we just saw an 'x' and we should return 1 for both the coefficient and the degree.
-        return [1, 1]
+        return [1, 1, '1']
       }
     }),
-    clause<{ c: 'string' }, [number, number]>({ c: 'string' }, ['-', c], (m) => {
+    clause<{ c: 'string' }, Term>({ c: 'string' }, ['-', c], (m) => {
       const [is_int, as_int] = parse_int(m('c'))
       if (is_int) {
-        return [-as_int, 0]
+        return [-as_int, 0, `-${m('c')}`]
       } else {
-        return [-1, 1]
+        return [-1, 1, '-1']
       }
     }),
-    clause<{ exp: 'string' }, [number, number]>({ exp: 'string' }, ['^', 'x', exp], (m) => {
-      return [1, pi(m('exp'))]
+    clause<{ exp: 'string' }, Term>({ exp: 'string' }, ['^', 'x', exp], (m) => {
+      return [1, pi(m('exp')), '1']
     }),
-    clause<{ exp: 'string' }, [number, number]>({ exp: 'string' }, ['-', ['^', 'x', exp]], (m) => {
-      return [-1, pi(m('exp'))]
+    clause<{ exp: 'string' }, Term>({ exp: 'string' }, ['-', ['^', 'x', exp]], (m) => {
+      return [-1, pi(m('exp')), '-1']
     }),
-    clause<{ c: 'string' }, [number, number]>({ c: 'string' }, ['*', c, 'x'], (m) => {
-      return [pi(m('c')), 1]
+    clause<{ c: 'string' }, Term>({ c: 'string' }, ['*', c, 'x'], (m) => {
+      return [pi(m('c')), 1, m('c')]
     }),
-    clause<{ c: 'string' }, [number, number]>({ c: 'string' }, ['*', ['-', c], 'x'], (m) => {
-      return [-pi(m('c')), 1]
+    clause<{ c: 'string' }, Term>({ c: 'string' }, ['*', ['-', c], 'x'], (m) => {
+      return [-pi(m('c')), 1, `-${m('c')}`]
     }),
-    clause<{ c: 'string', exp: 'string' }, [number, number]>({ c: 'string', exp: 'string' }, ['*', c, ['^', 'x', exp]], (m) => {
-      return [pi(m('c')), assert_result(parse_int(m('exp')))]
+    clause<{ c: 'string', exp: 'string' }, Term>({ c: 'string', exp: 'string' }, ['*', c, ['^', 'x', exp]], (m) => {
+      return [pi(m('c')), assert_result(parse_int(m('exp'))), m('c')]
     }),
-    clause<{ c: 'string', exp: 'string' }, [number, number]>({ c: 'string', exp: 'string' }, ['*', ['-', c], ['^', 'x', exp]], (m) => {
-      return [-pi(m('c')), assert_result(parse_int(m('exp')))]
+    clause<{ c: 'string', exp: 'string' }, Term>({ c: 'string', exp: 'string' }, ['*', ['-', c], ['^', 'x', exp]], (m) => {
+      return [-pi(m('c')), assert_result(parse_int(m('exp'))), `-${m('c')}`]
     }),
   ])
 }
@@ -386,7 +407,13 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
     clause<{ a: 'string' }, ModelAssignmentOutput>({ a: 'string' }, a, (m) => {
       const ma = m('a')
       const as_float = assert_result(parse_float(ma))
-      return { tag: 'literal', value: as_float }
+      // Z3 prints an integer-valued real as e.g. `12.0`. Keep its exact digits
+      // whenever a double cannot hold them.
+      const integer_digits = /^([0-9]+)(?:\.0+)?$/.exec(ma)?.[1]
+      if (integer_digits !== undefined) {
+        return Number.isSafeInteger(as_float) ? { tag: 'literal', value: as_float } : { tag: 'literal', value: as_float, source: integer_digits.replace(/^0+(?=[0-9])/, '') }
+      }
+      return as_float.toString() === ma ? { tag: 'literal', value: as_float } : { tag: 'literal', value: as_float, source: ma }
     }),
     clause<{ a: 's' }, ModelAssignmentOutput>({ a: 's' }, ['-', a], (m) => {
       const inner = parse_to_assignment(m('a'))
@@ -426,21 +453,24 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
           assert(sum_s[0] === '+', `first element of sum isn\'t '+', but is instead '${sum_s[0]}'!`)
 
           const coefficients: number[] = []
+          const sources: string[] = []
           const n_terms = sum_s.length - 1  // -1 to exclude leading '+'.
           let largest_exp = 0
           let previous_exp: number | undefined = undefined
           for (let term_index = 0; term_index < n_terms; term_index++) {
             const term = assert_exists(sum_s[1 + term_index], `term missing at index ${1 + term_index!}`)
-            const [c, exp] = parse_poly_term(term)
+            const [c, exp, source] = parse_poly_term(term)
             if (previous_exp !== undefined && previous_exp <= exp) {
               throw new Error('Expected exponents to monotonically decrease in polynomial!')
             }
             if (previous_exp !== undefined) {
               for (let exp_gap = previous_exp - 1; exp_gap > exp; exp_gap--) {
                 coefficients.push(0)
+                sources.push('0')
               }
             }
             coefficients.push(c)
+            sources.push(source)
 
             largest_exp = Math.max(largest_exp, exp)
             previous_exp = exp
@@ -448,6 +478,7 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
           if (previous_exp !== undefined) {
             for (let exp_gap = previous_exp - 1; exp_gap >= 0; exp_gap--) {
               coefficients.push(0)
+              sources.push('0')
             }
           }
           
@@ -455,7 +486,12 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
           const index = typeof index_s === 'string' ? assert_result(parse_int(index_s))
             : typeof index_s === 'number' ? index_s
             : -1
-          return { tag: 'generic-root-obj', degree: largest_exp, coefficients, index }
+          // Doubles cannot hold large coefficients exactly; keep Z3's digits.
+          const needs_exact = coefficients.some((coefficient) => !Number.isSafeInteger(coefficient))
+          const have_exact = sources.every((source) => /^-?[0-9]+$/.test(source))
+          return needs_exact && have_exact
+            ? { tag: 'generic-root-obj', degree: largest_exp, coefficients, index, coefficient_sources: sources }
+            : { tag: 'generic-root-obj', degree: largest_exp, coefficients, index }
         } else {
           return { tag: 'unknown', s: s('s') }
         }
@@ -466,7 +502,7 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
 export const model_assignment_output_to_s = (output: ModelAssignmentOutput): S => {
   const sub = (output: ModelAssignmentOutput): S => model_assignment_output_to_s(output)
   if (output.tag === 'literal') {
-    return output.value.toString()
+    return literal_text(output)
   } else if (output.tag === 'negative') {
     return ['-', sub(output.inner)]
   } else if (output.tag === 'rational') {
@@ -496,8 +532,9 @@ export const model_assignment_output_to_s = (output: ModelAssignmentOutput): S =
 }
 
 export const expr_to_assignment = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, expr: Expr<CtxKey>): Promise<ModelAssignmentOutput> => {
-  const value_expr = await ctx.simplify(model.eval(expr))
-  // const value_expr = await ctx.simplify(ctx.Real.val(-2138))
+  // Model completion gives a value to variables Z3 left unassigned (for
+  // example `x` in `0*x = 0`), which would otherwise stay symbolic.
+  const value_expr = await ctx.simplify(model.eval(expr, true))
   const parsed_s = parse_s(value_expr.sexpr())
   const value = parse_to_assignment(parsed_s)
   return value
@@ -570,22 +607,7 @@ export const real_expr_to_arith = <CtxKey extends string>(ctx: Context<CtxKey>, 
   } else if (expr.tag === 'plus') {
     return ctx.Sum(sub(expr.left), sub(expr.right))
   } else if (expr.tag === 'power') {
-    const integer_literal = (e: RealExpr): number | undefined => {
-      if (e.tag === 'literal' && Number.isSafeInteger(e.value)) {
-        return e.value
-      } else if (e.tag === 'negative' && e.expr.tag === 'literal' && Number.isSafeInteger(e.expr.value)) {
-        return -e.expr.value
-      } else {
-        return undefined
-      }
-    }
-    const exp = integer_literal(expr.exponent)
-    if (exp === undefined) {
-      throw new Error('Model evaluator exponentiation requires an integer literal exponent.')
-    }
-    if (Math.abs(exp) > MAX_ABS_SOLVER_EXPONENT) {
-      throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exp}.`)
-    }
+    const exp = checked_integer_exponent(expr.base, expr.exponent)
     const base = sub(expr.base)
     const product = (count: number): Arith<CtxKey> => {
       if (count === 0) {
@@ -605,7 +627,7 @@ export const real_expr_to_arith = <CtxKey extends string>(ctx: Context<CtxKey>, 
       return ctx.Sum(first_var_expr, ...rest_var_exprs)
     }
   } else if (expr.tag === 'variable') {
-    return ctx.Const(expr.id, ctx.Real.sort())
+    return ctx.Const(real_variable_id(expr.id), ctx.Real.sort())
   } else {
     return fallthrough('real_expr_to_arith', expr)
   }
@@ -687,7 +709,6 @@ export const pr_sat_with_options = async <CtxKey extends string>(
     ['define-fun', `s_${index_to_eliminate}`, [], 'Real', real_expr_to_smtlib(redef)],
   ]
   const smtlib_string = smtlib_lines.map((l) => s_to_string(l, false)).join('\n')
-  console.log(smtlib_string)
   solver.fromString(smtlib_string)
   const result = await solver.check()
 
@@ -736,10 +757,13 @@ export type WrappedSolverResult =
   | {
     status: 'sat'
     state_assignments: Record<number, ModelAssignmentOutput>
+    // Values of the user's real variables, keyed by variable name.
+    variable_assignments: Record<string, ModelAssignmentOutput>
     evaluate(tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput>
   }
   | { status: 'unsat' }
-  | { status: 'unknown' }
+  // `reason` is Z3's own explanation, e.g. 'timeout'.
+  | { status: 'unknown', reason?: string }
   | { status: 'exception', message: string }
   | { status: 'cancelled' }
 
@@ -769,6 +793,23 @@ export type PrSATResult = {
   }
   smtlib_input: string,
   solver_output: WrappedSolverResult
+}
+
+// Reads the value of each of the user's real variables from a model, through
+// the evaluator of whichever semantics produced it (classical, ERS or CCK).
+export const read_variable_assignments = async (
+  tt: TruthTable,
+  evaluate: ModelEvaluator,
+): Promise<Record<string, ModelAssignmentOutput>> => {
+  const variable_assignments: Record<string, ModelAssignmentOutput> = {}
+  for (const id of tt.variables.real) {
+    const value = await evaluate(tt, { tag: 'real_expr', real_expr: { tag: 'variable', id } })
+    if (value.tag !== 'result') {
+      throw new Error(`Unable to read the value of variable '${id}' from the model.`)
+    }
+    variable_assignments[id] = value.result
+  }
+  return variable_assignments
 }
 
 export const pr_sat_wrapped = async (
@@ -808,6 +849,7 @@ export const pr_sat_wrapped = async (
       solver_output: {
         ...result,
         state_assignments: { ...result.state_assignments, [index_to_eliminate]: elim_var_value.result },
+        variable_assignments: await read_variable_assignments(tt, result.evaluate),
       }
     }
   } else {
@@ -844,7 +886,7 @@ export const run_solve_cancel_logic = async <R>(
   const user_cancel = new Promise<{ tag: 'cancelled' }>((resolve) => {
     abort_signal?.addEventListener('abort', () => {
       resolve({ tag: 'cancelled' })
-    })
+    }, { once: true })
   })
 
   const run = on_run(abort_signal).then((r) => ({ tag: 'finished' as const, result: r }))
@@ -874,10 +916,35 @@ export const run_solve_cancel_logic = async <R>(
   }
 }
 
+type Z3Interface = Z3HighLevel & Z3LowLevel
+
+// Stops the worker threads of a Z3 instance that is being replaced. Without
+// this the old instance keeps its 2 GB heap and threads (possibly still
+// running an abandoned solve) for as long as the page stays open.
+const terminate_z3_threads = (z3_interface: Z3Interface | undefined): void => {
+  try {
+    const em = (z3_interface as { em?: { PThread?: { terminateAllThreads?: () => void } } } | undefined)?.em
+    em?.PThread?.terminateAllThreads?.()
+  } catch (error) {
+    console.error('Unable to stop the previous Z3 instance', error)
+  }
+}
+
 export class WrappedSolver {
   private reinitialize_in_flight: Promise<void> | undefined
+  // One context per Z3 instance, shared by every solve. z3-solver never frees
+  // a context, so a context per solve exhausts Z3's fixed 2 GB heap after
+  // roughly two hundred solves.
+  private context: Context<'main'> | undefined
 
-  constructor(private z3_interface: (Z3HighLevel & Z3LowLevel) | undefined, private readonly init: () => Promise<(Z3HighLevel & Z3LowLevel) | undefined>) {
+  constructor(private z3_interface: Z3Interface | undefined, private readonly init: () => Promise<Z3Interface | undefined>) {
+  }
+
+  private get_context(z3_interface: Z3Interface): Context<'main'> {
+    if (this.context === undefined) {
+      this.context = z3_interface.Context('main')
+    }
+    return this.context
   }
 
   private async reinitialize(): Promise<void> {
@@ -886,8 +953,12 @@ export class WrappedSolver {
     }
     const pending = (async () => {
       const old = this.z3_interface
-      this.z3_interface = await this.init()
-      console.log('reinitialized?', old !== this.z3_interface)
+      const fresh = await this.init()
+      this.z3_interface = fresh
+      this.context = undefined
+      if (fresh !== undefined && fresh !== old) {
+        terminate_z3_threads(old)
+      }
     })()
     this.reinitialize_in_flight = pending
     try {
@@ -897,6 +968,8 @@ export class WrappedSolver {
     }
   }
 
+  // Shared by the classical, ERS and CCK solve paths; `make_evaluator` supplies
+  // the model evaluator for the selected semantics.
   async solve_with_evaluator(
     smtlib_string: string,
     timeout_ms: number,
@@ -904,16 +977,13 @@ export class WrappedSolver {
     abort_signal?: AbortSignal,
     cancel_fallback?: () => Promise<undefined>,
   ): Promise<WrappedSolverResult> {
-    // This function is about to get more complicated -- yay!
     // On cancel, attempt interrupt.
     // If the interrupt succeeds within a certain timeout, resolve with a 'cancel' status.
     // If the interrupt does NOT succeed within the timeout, resolve anyway with a 'cancel' status.
     // Otherwise everything else should resolve normally.
-    // This logic is complex enough it might be a good idea to make this mockable.
 
-    // const used_ctx = this.z3_interface.Context('main')
-    // const solver = new used_ctx.Solver('QF_NRA')
-    // const smtlib_lines_string = smtlib_lines.map((s) => s_to_string(s, false)).join('\n')
+    // Set by on_cancel so that on_slow_cancel never loads a second Z3 instance.
+    let cancel_reinitialization: Promise<void> | undefined
 
     return await run_solve_cancel_logic<WrappedSolverResult>(
       async (abort_signal?: AbortSignal): Promise<WrappedSolverResult> => {  // on_run
@@ -921,22 +991,28 @@ export class WrappedSolver {
           return { status: 'cancelled' }
         }
 
-        const used_ctx = this.z3_interface.Context('main')
+        const used_ctx = this.get_context(this.z3_interface)
         const solver = new used_ctx.Solver('QF_NRA')
+        // The model holds its own reference, so the solver can be freed as
+        // soon as this solve is over.
+        const release_solver = () => {
+          try {
+            solver.release()
+          } catch (error) {
+            console.error('Unable to release the Z3 solver', error)
+          }
+        }
         solver.set('timeout', timeout_ms)
-        // const smtlib_lines_string = smtlib_lines.map((s) => s_to_string(s, false)).join('\n')
-        const smtlib_lines_string = smtlib_string
 
         try {
-          solver.fromString(smtlib_lines_string)
+          solver.fromString(smtlib_string)
         } catch (e: any) {
-          console.error('smtlib_lines:\n', smtlib_lines_string)
+          console.error('smtlib_lines:\n', smtlib_string)
+          release_solver()
           throw e
         }
 
-        // let interrupted = false
         const on_abort = () => {
-          // interrupted = true
           used_ctx.interrupt()
         }
         abort_signal?.addEventListener('abort', on_abort)
@@ -947,31 +1023,52 @@ export class WrappedSolver {
             const model = solver.model()
             const evaluate = make_evaluator(used_ctx, model)
             const state_assignments = await model_to_assignments(used_ctx, model)
-            return { status: 'sat', evaluate, state_assignments }
+            return { status: 'sat', evaluate, state_assignments, variable_assignments: {} }
+          } else if (result === 'unknown') {
+            let reason: string | undefined
+            try {
+              reason = solver.reasonUnknown()
+            } catch {
+              reason = undefined
+            }
+            return reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason }
           } else {
             return { status: result }
           }
         } catch (e: any) {
-          return { status: 'exception', message: e.message }
+          const message = String(e?.message ?? e)
+          if (/abort|out of memory|\boom\b/i.test(message)) {
+            // Z3 itself died (typically it ran out of memory on a very hard
+            // problem). That instance cannot be used again, so load a fresh
+            // one; otherwise every later solve would fail until a page reload.
+            void this.reinitialize().catch((error) => {
+              console.error('Z3 reinitialization failed after a Z3 abort', error)
+            })
+          }
+          return { status: 'exception', message }
         } finally {
           abort_signal?.removeEventListener('abort', on_abort)
+          release_solver()
         }
 
       },
       async () => {  // on_cancel
         // Reinitialize Z3 after any cancel - the context may be in a bad state after interrupt
-        await this.reinitialize()
+        cancel_reinitialization = this.reinitialize()
+        await cancel_reinitialization
         return { status: 'cancelled' }
       },
       async () => {  // on_slow_cancel
-        console.log('attempting slow cancel...')
         await cancel_fallback?.()
-        void this.reinitialize().catch((error) => {
+        // on_cancel has already started loading a fresh Z3 instance. Reuse
+        // that reload (finished or not) and do not make the cancellation
+        // result wait for it.
+        void (cancel_reinitialization ?? this.reinitialize()).catch((error) => {
           console.error('Z3 reinitialization failed after cancellation', error)
         })
         return { status: 'cancelled' }
       },
-      2 * 2000,  // two seconds before slow_cancel
+      4000,  // milliseconds of waiting for a clean interrupt before the slow cancel
       abort_signal,
     )
   }

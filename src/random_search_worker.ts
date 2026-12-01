@@ -43,7 +43,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     const { solver_output, ...rest } = result
     const cloneable_output =
       solver_output.status === 'sat'
-        ? { status: 'sat' as const, state_assignments: solver_output.state_assignments }
+        ? { status: 'sat' as const, state_assignments: solver_output.state_assignments, variable_assignments: solver_output.variable_assignments }
         : solver_output
     self.postMessage({ tag: 'done', result: { ...rest, solver_output: cloneable_output } })
   } catch (e: any) {

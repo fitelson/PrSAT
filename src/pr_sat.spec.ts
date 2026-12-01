@@ -369,54 +369,54 @@ describe('*_to_smtlib', () => {
   const [a, b, c, d, e, f, g, h] = [vbl({ id: 'a' }), vbl({ id: 'b' }), vbl({ id: 'c' }), vbl({ id: 'd' }), vbl({ id: 'e' }), vbl({ id: 'f' }), vbl({ id: 'g' }), vbl({ id: 'h' })]
   test('+ (flat)', () => {
     const expr = plus(plus(plus(plus(a, b), c), d), plus(e, plus(f, plus(g, h))))
-    const expected = ['+', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    const expected = ['+', 'v_a', 'v_b', 'v_c', 'v_d', 'v_e', 'v_f', 'v_g', 'v_h']
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('* (flat)', () => {
     const expr = multiply(multiply(multiply(multiply(a, b), c), d), multiply(e, multiply(f, multiply(g, h))))
-    const expected = ['*', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    const expected = ['*', 'v_a', 'v_b', 'v_c', 'v_d', 'v_e', 'v_f', 'v_g', 'v_h']
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('- (flat)', () => {
     const expr = minus(minus(minus(minus(a, b), c), d), e)
-    const expected = ['-', 'a', 'b', 'c', 'd', 'e']
+    const expected = ['-', 'v_a', 'v_b', 'v_c', 'v_d', 'v_e']
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('- (half-flat)', () => {
     const expr = minus(minus(minus(minus(a, b), c), d), minus(e, minus(f, minus(g, h))))
-    const expected = ['-', 'a', 'b', 'c', 'd', ['-', 'e', ['-', 'f', ['-', 'g', 'h']]]]
+    const expected = ['-', 'v_a', 'v_b', 'v_c', 'v_d', ['-', 'v_e', ['-', 'v_f', ['-', 'v_g', 'v_h']]]]
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('-', () => {
     const expr = minus(a, minus(b, minus(c, minus(d, e))))
-    const expected = ['-', 'a', ['-', 'b', ['-', 'c', ['-', 'd', 'e']]]]
+    const expected = ['-', 'v_a', ['-', 'v_b', ['-', 'v_c', ['-', 'v_d', 'v_e']]]]
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('/ (flat)', () => {
     const expr = divide(divide(divide(divide(a, b), c), d), e)
-    const expected = ['/', 'a', 'b', 'c', 'd', 'e']
+    const expected = ['/', 'v_a', 'v_b', 'v_c', 'v_d', 'v_e']
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('/ (half-flat)', () => {
     const expr = divide(divide(divide(divide(a, b), c), d), divide(e, divide(f, divide(g, h))))
-    const expected = ['/', 'a', 'b', 'c', 'd', ['/', 'e', ['/', 'f', ['/', 'g', 'h']]]]
+    const expected = ['/', 'v_a', 'v_b', 'v_c', 'v_d', ['/', 'v_e', ['/', 'v_f', ['/', 'v_g', 'v_h']]]]
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('/', () => {
     const expr = divide(a, divide(b, divide(c, divide(d, e))))
-    const expected = ['/', 'a', ['/', 'b', ['/', 'c', ['/', 'd', 'e']]]]
+    const expected = ['/', 'v_a', ['/', 'v_b', ['/', 'v_c', ['/', 'v_d', 'v_e']]]]
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('^ expands nonnegative integer exponents', () => {
-    expect(real_expr_to_smtlib({ tag: 'power', base: a, exponent: lit({ value: 3 }) })).toEqual(['*', 'a', 'a', 'a'])
+    expect(real_expr_to_smtlib({ tag: 'power', base: a, exponent: lit({ value: 3 }) })).toEqual(['*', 'v_a', 'v_a', 'v_a'])
     expect(real_expr_to_smtlib({ tag: 'power', base: a, exponent: lit({ value: 0 }) })).toEqual('1')
   })
   test('^ expands negative integer exponents', () => {
-    expect(real_expr_to_smtlib({ tag: 'power', base: a, exponent: { tag: 'negative', expr: lit({ value: 2 }) } })).toEqual(['/', '1', ['*', 'a', 'a']])
+    expect(real_expr_to_smtlib({ tag: 'power', base: a, exponent: { tag: 'negative', expr: lit({ value: 2 }) } })).toEqual(['/', '1', ['*', 'v_a', 'v_a']])
   })
   test('constraint conditionals stay binary', () => {
     const [p, q, r] = [eq(a, b), eq(c, d), eq(e, f)]
-    expect(constraint_to_smtlib(cimp(p, cimp(q, r)))).toEqual(['=>', ['=', 'a', 'b'], ['=>', ['=', 'c', 'd'], ['=', 'e', 'f']]])
+    expect(constraint_to_smtlib(cimp(p, cimp(q, r)))).toEqual(['=>', ['=', 'v_a', 'v_b'], ['=>', ['=', 'v_c', 'v_d'], ['=', 'v_e', 'v_f']]])
   })
   test('conditional-probability definedness is guarded under disjunction', () => {
     const [A, B] = [letter({ id: 'A', index: 0 }), letter({ id: 'B', index: 0 })]
@@ -462,13 +462,44 @@ describe('*_to_smtlib', () => {
 
     expect(constraint_to_smtlib(simplified)).toEqual(['=', ['/', '1', 'a_1'], '1'])
   })
+  test('nested powers are rejected once they expand past the limit', () => {
+    const squared = (base: RealExpr, exponent: number): RealExpr => ({ tag: 'power', base, exponent: lit({ value: exponent }) })
+    expect(() => real_expr_to_smtlib(squared(squared(a, 1024), 1024))).toThrow('Nested exponents multiply')
+    expect(() => real_expr_to_smtlib(squared(squared(a, 16), 16))).not.toThrow()
+  })
+  test('the nested-power limit counts every part of a trivalent probability', () => {
+    // ERS and CCK translate Pr(...) to ite(D = 0, 1, N / D); a power copies all of it.
+    const denominator = real_expr_builder.svs([0, 1])
+    const totalized = real_expr_builder.ite(
+      eq(denominator, lit({ value: 0 })),
+      lit({ value: 1 }),
+      real_expr_builder.divide(real_expr_builder.svs([0]), denominator),
+    )
+    const raised = (base: RealExpr, exponent: number): RealExpr => ({ tag: 'power', base, exponent: lit({ value: exponent }) })
+    expect(() => real_expr_to_smtlib(raised(totalized, 1024))).not.toThrow()
+    expect(() => real_expr_to_smtlib(raised(raised(totalized, 1024), 1024))).toThrow('Nested exponents multiply')
+  })
+  test('a chain of biconditionals does not double in size per link', () => {
+    const tt = make_tt([])
+    const atom = eq(a, b)
+    const chain = (n: number): Constraint => n === 1 ? atom : { tag: 'biconditional', left: atom, right: chain(n - 1) }
+    const size = (n: number): number => {
+      const [guarded] = enrich_constraints(tt, tt.n_states() - 1, false, [chain(n)]).slice(-1)
+      return JSON.stringify(constraint_to_smtlib(guarded)).length
+    }
+    expect(size(30)).toBeLessThan(4 * size(10))
+  })
+  test('variable names cannot collide with SMT-LIB builtins', () => {
+    expect(real_expr_to_smtlib(vbl({ id: 'and' }))).toEqual('v_and')
+    expect(real_expr_to_smtlib(vbl({ id: 'true' }))).toEqual('v_true')
+  })
   test('free real variables are collected and declared', () => {
     const constraint = eq(pr({ arg: letter({ id: 'A', index: 0 }) }), vbl({ id: 'x' }))
     const variables = variables_in_constraints([constraint])
     expect(variables.real).toEqual(['x'])
     const tt = new TruthTable(variables)
     const declarations = constraints_to_smtlib_lines(tt, tt.n_states() - 1, translate(tt, [constraint]))
-    expect(declarations).toContainEqual(['declare-const', 'x', 'Real'])
+    expect(declarations).toContainEqual(['declare-const', 'v_x', 'Real'])
   })
 })
 

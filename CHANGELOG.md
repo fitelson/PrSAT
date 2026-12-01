@@ -17,6 +17,90 @@
   built-package browser probe covering ERS, CCK and Random Search passes;
   npm audit reports zero vulnerabilities.
 
+### Fixed: December 2026 code review (ported from PrSAT 3.0)
+
+The fixes released in classical PrSAT 3.0 on 2026-12-01, applied to classical,
+Trivalent (ERS) and Trivalent (CCK) Z3 solving and, where the same pattern
+exists, to Random Search. ERS and CCK semantics are unchanged.
+
+Solver and Z3 lifetime
+- One Z3 context is now shared by every solve in all three modes
+  (`WrappedSolver.solve_with_evaluator`). A context per solve was never freed
+  and exhausted Z3's 2 GB heap after about 186 solves in one page session.
+- A cancel now loads exactly one fresh Z3 instance and stops the old
+  instance's worker threads. If Z3 itself aborts (out of memory), a fresh
+  instance is loaded automatically.
+- Constraint-level biconditionals are guarded without copying both sides; long
+  `<->` chains no longer double the solver input per link. Random Search had
+  the same doubling in its cost function, which expanded every biconditional
+  into a normal form; `build_cost_function` now compiles the same cost values
+  without building that form (`polarized_cost` in `src/cost_function.ts`).
+- Nested powers are rejected once they would expand past 65,536 terms; a
+  trivalent `Pr(...)` counts with its condition and both branches. Random
+  Search inherits the limit through its existing solver-language check.
+- Reaching the time limit is reported as such, with the limit, in place of the
+  bare "Unable to determine" message. This also covers a search stopped by the
+  Timeout countdown, which is how Random Search reaches the limit; that used
+  to read "Solve was cancelled".
+
+Language
+- Real variables must be lower-case words. An upper-case letter outside
+  `Pr(...)` (as in `Pr(A) > B`) is now a syntax error; it used to be read
+  silently as a free real variable.
+- Variable names can no longer collide with SMT-LIB builtins (`and`, `or`,
+  `true`); they are prefixed with `v_` in the solver input and in the three Z3
+  model evaluators. State variables keep their `a_i` names, and the Maple and
+  browser equation solvers see only state variables (`a1`, `a2`, ...).
+- Exponents that are not integer literals (`x^2^3`, `x^(1/2)`) are rejected
+  when typed, not at solve time.
+- Extremely long or deeply nested lines are a syntax error; they used to
+  overflow the stack and show the "Unexpected Exception" banner.
+
+Model display and evaluation
+- Values of real variables are shown with the model in classical, ERS and CCK
+  results, including for constraints with no sentence letters, and the
+  evaluator is available for those models. Random Search still rejects free
+  real variables, so its models have no variable values.
+- Displayed values are exact. Large integers and rationals keep all their
+  digits, and quadratic irrationals are simplified in exact integer
+  arithmetic.
+- Evaluating a variable Z3 left unassigned (for example after `0*x = 0`) no
+  longer throws, in any mode.
+- The evaluator marks a constraint result that depends on an undefined term (a
+  zero denominator). In ERS and CCK every `Pr(...)` term has a value, so only
+  an arithmetic zero denominator is marked there. The Random Search (exact
+  rational) evaluators mark results the same way.
+- The Random Search evaluators apply the exponent limits before exact
+  arithmetic, so a deeply nested power typed into Evaluate cannot freeze the
+  page.
+
+Interface
+- Find Model is enabled from one rule: only when Z3 is loaded, no search is
+  running, and every row parses. It could previously be enabled while Z3 was
+  still reloading after a slow cancel.
+- A failed solve clears the previous model; it no longer stays on screen under
+  the error.
+- A finished result (such as "Solve was cancelled") is no longer replaced when
+  Z3 finishes reloading.
+- Backspace at the start of the first row no longer appends its text to the
+  second row.
+- Load From File clears the batch buffer, so a later Parse click cannot
+  overwrite edits with the file's contents.
+- Text being typed into an Evaluate box is no longer erased when a solve
+  finishes, and a row's preview dims while typing instead of vanishing.
+- Debug logging of every model and state change was removed.
+
+Documentation and tests
+- The help text and project webpage now document real variables, undefined
+  terms, negative exponents, and the `-` negation caveat.
+- Added `src/wrapped_solver.spec.ts` for the solve paths the app uses
+  (classical, ERS, CCK and Random Search results), cost-function agreement
+  tests in `src/cost_function.spec.ts`, and eleven Chromium regressions in
+  `tests/simple.spec.ts`.
+- Checks: build, lint, 791 unit tests (including the 7 live Maple 2024 bridge
+  cases), 38 Chromium tests and 16 family contracts pass. An independent exact
+  cross-check of 2,500 random classical problems found no disagreement.
+
 ## 2026-10-13
 
 - Aligned the build and test toolchain with classical PrSAT: TypeScript native

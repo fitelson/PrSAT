@@ -6,6 +6,10 @@ import {
   MATHEMATICA_MARGIN,
 } from './cost_function'
 import { constraint_builder, real_expr_builder } from './pr_sat'
+import { Random } from './random'
+import { PrSat } from './types'
+
+type Constraint = PrSat['Constraint']
 
 const { lit, svs, plus } = real_expr_builder
 const { eq, neq, gt, gte, lt, lte, cand, cor, cnot, cimp, ciff } = constraint_builder
@@ -169,5 +173,57 @@ describe('build_cost_function — compounds', () => {
     // cost = 0.1 + (0.5 - x)
     expect(f([0.5])).toBeCloseTo(0.1)
     expect(f([0.61])).toBeCloseTo(-0.01)
+  })
+})
+
+describe('build_cost_function — agreement with the normal form', () => {
+  // Cost of a normal form: conjunction -> max, disjunction -> min, atoms as given.
+  const normal_form_cost = (c: Constraint, x: number[]): number => {
+    if (c.tag === 'conjunction') return Math.max(normal_form_cost(c.left, x), normal_form_cost(c.right, x))
+    if (c.tag === 'disjunction') return Math.min(normal_form_cost(c.left, x), normal_form_cost(c.right, x))
+    return build_cost_function([c])(x)
+  }
+
+  const random_constraint = (random: Random, depth: number): Constraint => {
+    const comparisons = [eq, neq, gt, gte, lt, lte]
+    if (depth === 0 || random.unit() < 0.2) {
+      const compare = comparisons[random.integer({ lower: 0, upper: comparisons.length - 1 })]!
+      return compare(svs([random.integer({ lower: 0, upper: 2 })]), lit(random.integer({ lower: 0, upper: 8 }) / 8))
+    }
+    const pick = random.integer({ lower: 0, upper: 4 })
+    if (pick === 0) return cnot(random_constraint(random, depth - 1))
+    const connective = [cand, cor, cimp, ciff][pick - 1]!
+    return connective(random_constraint(random, depth - 1), random_constraint(random, depth - 1))
+  }
+
+  test('every connective, at every nesting, costs what its normal form costs', () => {
+    const random = new Random('cost-normal-form')
+    for (let i = 0; i < 300; i++) {
+      const c = random_constraint(random, 5)
+      const f = build_cost_function([c])
+      const normal_form = normalize_constraint(c)
+      for (let j = 0; j < 5; j++) {
+        const x = [random.unit(), random.unit(), random.unit()]
+        expect(f(x)).toBe(normal_form_cost(normal_form, x))
+      }
+    }
+  })
+
+  test('a chain of biconditionals does not double in cost per link', () => {
+    const atom = (i: number): Constraint => gt(svs([i % 3]), lit(0.25))
+    const chain = (n: number): Constraint => n === 1 ? atom(n) : ciff(atom(n), chain(n - 1))
+    // The normal form of a 200-link chain has about 2^200 atoms.
+    const f = build_cost_function([chain(200), lt(svs([0]), lit(0.9))])
+    const start = performance.now()
+    for (let i = 0; i < 200; i++) {
+      expect(Number.isFinite(f([i / 200, 0.5, 0.1]))).toBe(true)
+    }
+    expect(performance.now() - start).toBeLessThan(2000)
+    // A short chain still agrees with its normal form exactly.
+    const short = chain(10)
+    const g = build_cost_function([short])
+    for (const x of [[0.1, 0.2, 0.3], [0.3, 0.3, 0.3], [0.9, 0.1, 0.26]]) {
+      expect(g(x)).toBe(normal_form_cost(normalize_constraint(short), x))
+    }
   })
 })

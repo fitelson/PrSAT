@@ -16,6 +16,8 @@ export const z3_status = 'z3-status'
 export const find_model = 'find-model'
 export const regular_toggle = 'regular-toggle'
 export const model_table = 'model-table'
+export const variable_table = 'variable-table'
+export const variable_value = (name: string): string => `variable-value-${name}`
 
 // export const single_input = readonly({
 //   constraint: test_id_generator('single-input-constraint'),

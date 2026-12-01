@@ -204,7 +204,8 @@ npx playwright test --project chromium tests/simple.spec.ts  # Single e2e test
 
 - Classical and ERS truth tables support at most 12 sentence letters (4096
   states). CCK supports at most 7 letters (2187 states).
-- Solver and Random Search exponent magnitudes are capped at 1024.
+- Solver and Random Search exponent magnitudes are capped at 1024, and nested
+  powers at 65,536 expanded terms (`checked_integer_exponent`).
 - Random Search accepts 1–100 search attempts and 1–200 rationalization
   attempts. SAT results must always pass exact rational verification; numerical
   success alone is never sufficient.
@@ -239,6 +240,23 @@ Standalone PoC for experimenting: `mathematica_compiled_random/CompiledRandomSea
 
 ## Recent Work (2026)
 
+- **2026-12-01:** Ported the December 2026 code-review fix set from PrSAT 3.0
+  to all three semantic modes: one shared Z3 context per Z3 instance (a
+  context per solve exhausted Z3's memory after about 186 solves); a single Z3
+  reload per cancel with the old instance's threads stopped; lower-case-only
+  real variables, named `v_<name>` in SMT-LIB and in the Z3 evaluators, with
+  their values shown with classical/ERS/CCK models (`variable_assignments`,
+  filled by `read_variable_assignments`); exact display of large values and
+  quadratic irrationals; undefined-term marking in every evaluator (in ERS/CCK
+  only arithmetic zero denominators); one rule for enabling Find Model;
+  stale-model, Backspace, file-load and typing-loss fixes; time-limit message
+  (also when the countdown stops Random Search); parse-time exponent checks
+  and a nested-power cap shared by the solvers and every evaluator. Random
+  Search still rejects free real variables, so its results carry
+  `variable_assignments: {}`; its cost function no longer expands
+  biconditionals (`polarized_cost`, same values as the normal form). The shipped solve path is
+  `WrappedSolver.solve_with_evaluator` (`src/wrapped_solver.spec.ts`). See
+  CHANGELOG.md.
 - **2026-07-13:** Restored the simple solver boundary. Classical, ERS, and CCK
   Z3 now use direct translation plus normalization-state elimination; the Z3
   equation preprocessor, exact-witness presearch, reduced-chart fallback,
