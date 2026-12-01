@@ -2,6 +2,21 @@
 
 > **Note:** Experimental fork of 3.0 to prototype a Random Search solver alongside Z3. Not deployed. See `RANDOM_SEARCH.md` for the design, `CLAUDE.md` for guidance.
 
+## 2026-12-01
+
+- Refreshed the build and test toolchain: Vite 8.4.0, Vitest 5.1.2,
+  Playwright 1.65.1, ESLint 10.16.0, typescript-eslint 8.74.0, jsdom 31.0.1,
+  and @types/node 26.6.11, with compatible transitive dev-dependency updates.
+  The npm pin is now 12.2.3. TypeScript native 7.0.2 is unchanged.
+- Corrected the TypeScript 6.0.3 compatibility-API alias to
+  `npm:typescript@6.0.3`, which the lockfile already installed; the old
+  `@typescript/typescript6@6.0.3` spec does not exist on npm.
+- Runtime dependencies are unchanged (z3-solver 5.4.1, engine 5.4.1.0).
+- Clean release checks: build, lint, 748 unit tests (including 7 live Maple
+  2024 bridge cases), 27 Chromium tests and 8 family contracts pass; a
+  built-package browser probe covering ERS, CCK and Random Search passes;
+  npm audit reports zero vulnerabilities.
+
 ## 2026-10-13
 
 - Aligned the build and test toolchain with classical PrSAT: TypeScript native
