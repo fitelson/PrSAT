@@ -14,6 +14,42 @@
   8 family contracts pass; a built-package browser probe covering ERS and CCK
   passes; npm audit reports zero vulnerabilities.
 
+### Fixed: December 2026 code review
+
+These are the fixes made to classical PrSAT 3.0 after its December 2026 code review, applied to all three semantic modes (Classical, Trivalent (ERS) and Trivalent (CCK)). The ERS and CCK semantics are unchanged.
+
+Solver and Z3 lifetime
+- One Z3 context is now shared by every solve in every mode. A context per solve was never freed and exhausted Z3's 2 GB heap after about 186 solves in one page session.
+- A cancel now loads exactly one fresh Z3 instance and stops the old instance's worker threads, so cancelled solves no longer leak a whole Z3 instance. If Z3 itself aborts (out of memory), a fresh instance is loaded automatically.
+- Constraint-level biconditionals are guarded without copying both sides; long `<->` chains no longer double the solver input per link. Nested powers are rejected once they would expand past 65,536 terms; in the trivalent modes the count includes all three parts of a totalized probability.
+- Reaching the time limit is reported as such, with the limit, in place of the bare "Unable to determine" message.
+
+Language
+- Real variables must be lower-case words. An upper-case letter outside `Pr(...)` (as in `Pr(A) > B`) is now a syntax error; it used to be read silently as a free real variable.
+- Variable names can no longer collide with SMT-LIB builtins (`and`, `or`, `true`); they are prefixed with `v_` in the solver input.
+- Exponents that are not integer literals (`x^2^3`, `x^(1/2)`) are rejected when typed, not at solve time.
+- Extremely long or deeply nested lines are a syntax error; they used to overflow the stack and show the "Unexpected Exception" banner.
+
+Model display and evaluation
+- Values of real variables are shown with the model in every mode, including for constraints with no sentence letters, and the evaluator is available for those models.
+- Displayed values are exact. Large integers and rationals keep all their digits, and quadratic irrationals are simplified in exact integer arithmetic; both used to pass through floating point.
+- Evaluating a variable Z3 left unassigned (for example after `0*x = 0`) no longer throws, in any mode.
+- The evaluator marks a constraint result that depends on an undefined term (a zero denominator). In the trivalent modes a probability whose true-plus-false mass is zero still has the value 1 and is not marked; only a division or negative power written in the input can be undefined there.
+
+Interface
+- Find Model is enabled only when Z3 is loaded, no search is running, and every row parses. Ticking Regular or a trivalent mode with an empty or invalid input does not enable it.
+- A failed solve clears the previous model; it no longer stays on screen under the error.
+- A finished result (such as "Solve was cancelled") is no longer replaced when Z3 finishes reloading.
+- Backspace at the start of the first row no longer appends its text to the second row.
+- Load From File clears the batch buffer, so a later Parse click cannot overwrite edits with the file's contents.
+- Text being typed into an Evaluate box is no longer erased when a solve finishes, and a row's preview dims while typing instead of vanishing.
+- Debug logging of every model and state change was removed.
+
+Documentation and tests
+- The help text and project webpage now document real variables, undefined terms in each mode, negative exponents, and the `-` negation caveat.
+- Added `src/wrapped_solver.spec.ts` for the solve path the app uses, covering the classical, ERS and CCK paths, plus Chromium regressions for all three modes.
+- Checks: build, lint, 665 unit tests, 41 Chromium tests and 16 family contracts pass. An independent exact cross-check of 2,500 random classical problems found no disagreement.
+
 ## 2026-10-13
 
 - Aligned the build and test toolchain with classical PrSAT: TypeScript native

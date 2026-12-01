@@ -144,8 +144,9 @@ describe('Pr3SAT wrapper', () => {
     const result = await pr3_sat_wrapped(new WrappedSolver(z3, init_z3), tt, [constraint])
     expect(result.solver_output.status).toBe('sat')
     if (result.solver_output.status === 'sat') {
+      // The right disjunct has an undefined term, which the evaluator flags.
       await expect(result.solver_output.evaluate(tt, { tag: 'constraint', constraint }))
-        .resolves.toEqual({ tag: 'bool-result', result: true })
+        .resolves.toEqual({ tag: 'bool-result', result: true, undefined_terms: true })
     }
   })
 

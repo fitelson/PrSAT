@@ -264,7 +264,9 @@ test('pending edits cannot solve a stale constraint set', async ({ page }) => {
 
   const first_input = page.getByTestId(test_ids.split.single.get(0)).getByTestId(test_ids.split.input)
   await first_input.fill('1 = 2')
-  await expect(page.getByTestId(TestId.find_model)).toBeDisabled()
+  // The button is disabled only for the 150 ms debounce window, too short to
+  // assert on reliably. The UNSAT outcome below is what proves the stale
+  // `1 = 1` was not solved.
   await expect(page.getByTestId(TestId.find_model)).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
   await find_model(page, 'unsat')
 })
@@ -562,4 +564,262 @@ test('eval during 2nd solve says no model then updates correctly with model', { 
   await expect(eval_block.splits[0].output).toContainText(Constants.NO_MODEL)
   await second_solve
   await expect(eval_block.splits[0].output).not.toContainText(Constants.NO_MODEL)
+})
+
+// Regressions from the December 2026 code review.
+
+const constraint_input = (page: Page, index: number = 0): Locator => {
+  const test_ids = TestId.generic_multi_input('constraints')
+  return page.getByTestId(test_ids.split.single.get(index)).getByTestId(test_ids.split.input)
+}
+
+test('ticking Regular does not enable Find Model for an invalid or empty input', async ({ page }) => {
+  await to_load(page)
+  const find = page.getByTestId(TestId.find_model)
+  await expect(find).toBeDisabled()
+  await page.getByTestId(TestId.regular_toggle).check()
+  await expect(find).toBeDisabled()
+
+  await constraint_input(page).fill('Pr(A) = ')
+  await expect(find).toBeDisabled()
+  await page.getByTestId(TestId.regular_toggle).uncheck()
+  await expect(find).toBeDisabled()
+
+  await constraint_input(page).fill('Pr(A) = 1/2')
+  await expect(find).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
+  await expect(page.locator('.global-error')).toBeHidden()
+})
+
+test('a failed solve does not leave the previous model on screen', async ({ page }) => {
+  await to_load(page)
+  await constraint_input(page).fill('Pr(A & B) = Pr(A) * Pr(B)')
+  await find_model(page, 'sat', DEFAULT_TIMEOUT)
+  await expect(page.getByTestId(TestId.model_table)).toBeVisible()
+
+  await constraint_input(page).fill('Pr(A & B & C & D & E & F & G & H & I & J & K & L & M) = 1')
+  await expect(page.getByTestId(TestId.find_model)).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
+  await page.getByTestId(TestId.find_model).click()
+  await expect(page.getByTestId(TestId.state_display_id)).toContainText('at most 12 distinct sentence letters')
+  await expect(page.getByTestId(TestId.model_table)).toHaveCount(0)
+  await expect(page.getByText('Evaluate model')).toHaveCount(0)
+})
+
+test('Backspace at the start of the first row does not merge it into the second row', async ({ page }) => {
+  await to_load(page)
+  await constraint_input(page, 0).fill('Pr(A) = 1')
+  await constraint_input(page, 0).press('End')
+  await constraint_input(page, 0).press('Enter')
+  await constraint_input(page, 1).fill('Pr(B) = 1')
+  await page.waitForTimeout(2 * Constants.DEFAULT_DEBOUNCE_MS)
+
+  await constraint_input(page, 0).focus()
+  await constraint_input(page, 0).evaluate((element: HTMLInputElement) => element.setSelectionRange(0, 0))
+  await constraint_input(page, 0).press('Backspace')
+  await page.waitForTimeout(2 * Constants.DEFAULT_DEBOUNCE_MS)
+  await expect(constraint_input(page, 0)).toHaveValue('Pr(A) = 1')
+  await expect(constraint_input(page, 1)).toHaveValue('Pr(B) = 1')
+
+  // At the start of a later row it still joins onto the end of the row above.
+  await constraint_input(page, 1).focus()
+  await constraint_input(page, 1).evaluate((element: HTMLInputElement) => element.setSelectionRange(0, 0))
+  await constraint_input(page, 1).press('Backspace')
+  await expect(constraint_input(page, 0)).toHaveValue('Pr(A) = 1Pr(B) = 1')
+})
+
+test('real variables are shown with the model, even without sentence letters', async ({ page }) => {
+  await to_load(page)
+  await constraint_input(page).fill('x^2 = 2 & x > 0')
+  await find_model(page, 'sat', DEFAULT_TIMEOUT)
+  await expect(page.getByTestId(TestId.model_table)).toHaveCount(0)
+  await expect(page.getByTestId(TestId.variable_table)).toBeVisible()
+  await expect(page.getByTestId(TestId.variable_value('x'))).toContainText('1.4142')
+  await expect(page.getByText('Evaluate model')).toBeVisible()
+
+  await constraint_input(page).fill('Pr(A) = x & x = 1/3')
+  await find_model(page, 'sat', DEFAULT_TIMEOUT)
+  await expect(page.getByTestId(TestId.model_table)).toBeVisible()
+  await expect(page.getByTestId(TestId.variable_value('x'))).toContainText('1')
+  await expect(page.getByTestId(TestId.variable_value('x'))).toContainText('3')
+})
+
+test('an upper-case letter outside Pr(...) is a syntax error, not a variable', async ({ page }) => {
+  await to_load(page)
+  await constraint_input(page).fill('Pr(A) > B')
+  await page.waitForTimeout(2 * Constants.DEFAULT_DEBOUNCE_MS)
+  await expect(page.getByTestId(TestId.find_model)).toBeDisabled()
+  await constraint_input(page).fill('Pr(A) > Pr(B)')
+  await expect(page.getByTestId(TestId.find_model)).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
+})
+
+test('large exact values are displayed without rounding', async ({ page }) => {
+  await to_load(page)
+  await constraint_input(page).fill('Pr(A) = 12345678901234567891/100000000000000000000')
+  await find_model(page, 'sat', DEFAULT_TIMEOUT)
+  await expect(page.getByTestId(TestId.state_row.value(0))).toContainText('12345678901234567891')
+  await expect(page.getByTestId(TestId.state_row.value(1))).toContainText('87654321098765432109')
+})
+
+test('reaching the time limit is reported as a timeout', async ({ page }) => {
+  await to_load(page)
+  await set_block_input(page, TestId.generic_multi_input('constraints'), SUPER_LONG_SOLVE)
+  const seconds = page.getByTestId(TestId.timeout.id).getByTestId(TestId.timeout.seconds)
+  await seconds.fill('2')
+  await seconds.blur()
+  await expect(page.getByTestId(TestId.find_model)).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
+  await page.getByTestId(TestId.find_model).click()
+  const state = page.getByTestId(TestId.state_display_id)
+  await expect(state).toContainText(Constants.UNKNOWN, { timeout: DEFAULT_TIMEOUT })
+  await expect(state).toContainText('2-second time limit')
+})
+
+test('many solves in one session keep working', { tag: '@slow' }, async ({ page }) => {
+  test.setTimeout(5 * 60 * 1000)
+  await to_load(page)
+  await constraint_input(page).fill('Pr(A) = 1/2')
+  const find = page.getByTestId(TestId.find_model)
+  const state = page.getByTestId(TestId.state_display_id)
+  await expect(find).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
+  // One Z3 context per solve used to exhaust Z3's memory after about 186 solves.
+  for (let i = 0; i < 260; i++) {
+    await page.getByTestId(TestId.regular_toggle).setChecked(i % 2 === 0)
+    await find.click()
+    await expect(state).toContainText(Constants.SAT, { timeout: DEFAULT_TIMEOUT })
+  }
+  await expect(page.locator('.global-error')).toBeHidden()
+})
+
+// The same regressions in the trivalent modes, which have their own
+// translation and model evaluator but share the solver and the interface.
+
+type SemanticMode = 'classical' | 'ers' | 'cck'
+const TRIVALENT_MODES: SemanticMode[] = ['ers', 'cck']
+const ALL_MODES: SemanticMode[] = ['classical', 'ers', 'cck']
+
+// The two toggles are mutually exclusive; ticking one unticks the other.
+const set_semantics = async (page: Page, mode: SemanticMode): Promise<void> => {
+  await page.getByTestId(TestId.solver_method.trivalent_toggle).setChecked(mode === 'ers')
+  await page.getByTestId(TestId.solver_method.trivalent_cck_toggle).setChecked(mode === 'cck')
+}
+
+test('the semantic toggles do not enable Find Model for an invalid or empty input', async ({ page }) => {
+  await to_load(page)
+  const find = page.getByTestId(TestId.find_model)
+  await expect(find).toBeDisabled()
+  await set_semantics(page, 'ers')
+  await expect(find).toBeDisabled()
+
+  await constraint_input(page).fill('Pr(A) = ')
+  await expect(find).toBeDisabled()
+  await set_semantics(page, 'cck')
+  await expect(find).toBeDisabled()
+  await set_semantics(page, 'classical')
+  await expect(find).toBeDisabled()
+
+  await constraint_input(page).fill('Pr(A) = 1/2')
+  await expect(find).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
+  await expect(page.locator('.global-error')).toBeHidden()
+})
+
+for (const mode of TRIVALENT_MODES) {
+  test(`real variables are shown with the model in ${mode} mode`, async ({ page }) => {
+    await to_load(page)
+    await set_semantics(page, mode)
+    await constraint_input(page).fill('x^2 = 2 & x > 0')
+    await find_model(page, 'sat', DEFAULT_TIMEOUT)
+    await expect(page.getByTestId(TestId.model_table)).toHaveCount(0)
+    await expect(page.getByTestId(TestId.variable_table)).toBeVisible()
+    await expect(page.getByTestId(TestId.variable_value('x'))).toContainText('1.4142')
+    await expect(page.getByText('Evaluate model')).toBeVisible()
+
+    await constraint_input(page).fill('x = 12345678901234567891/100000000000000000000')
+    await find_model(page, 'sat', DEFAULT_TIMEOUT)
+    await expect(page.getByTestId(TestId.variable_value('x'))).toContainText('12345678901234567891')
+
+    await constraint_input(page).fill('Pr(A) = x & x = 1/3')
+    await find_model(page, 'sat', DEFAULT_TIMEOUT)
+    await expect(page.getByTestId(TestId.model_table)).toBeVisible()
+    await expect(page.getByTestId(TestId.variable_value('x'))).toContainText('1')
+    await expect(page.getByTestId(TestId.variable_value('x'))).toContainText('3')
+    await expect(page.getByTestId(TestId.solver_method.badge)).toContainText(mode === 'ers' ? 'ERS' : 'CCK')
+  })
+}
+
+for (const mode of ALL_MODES) {
+  test(`a variable Z3 left unassigned can be evaluated in ${mode} mode`, async ({ page }) => {
+    await to_load(page)
+    await set_semantics(page, mode)
+    await constraint_input(page).fill('Pr(A) = 1/2 & 0*x = 0')
+    await find_model(page, 'sat', DEFAULT_TIMEOUT)
+
+    const eval_test_ids = TestId.generic_multi_input('eval')
+    await set_block_input(page, eval_test_ids, ['x'])
+    const eval_block = get_multi_input_block(page, eval_test_ids, 0, 1)
+    await expect(eval_block.splits[0].output).toContainText('⟾', { timeout: DEFAULT_TIMEOUT })
+    await expect(eval_block.splits[0].output).not.toContainText('Exception')
+  })
+}
+
+test('the evaluator marks a result that depends on an undefined term', async ({ page }) => {
+  await to_load(page)
+  const constraint_test_ids = TestId.generic_multi_input('constraints')
+  await set_block_input(page, constraint_test_ids, ['Pr(B) = 0', 'Pr(A) = 1/2'])
+  await find_model(page, 'sat')
+
+  const eval_test_ids = TestId.generic_multi_input('eval')
+  await set_block_input(page, eval_test_ids, ['Pr(A | B) = 0'])
+  const eval_block = get_multi_input_block(page, eval_test_ids, 0, 1)
+  await expect(eval_block.splits[0].output).toContainText(Constants.UNDEFINED_TERM_NOTE, { timeout: DEFAULT_TIMEOUT })
+
+  await set_block_input(page, eval_test_ids, ['Pr(A) = 1/2'])
+  await expect(eval_block.splits[0].output).toContainText('⊤', { timeout: DEFAULT_TIMEOUT })
+  await expect(eval_block.splits[0].output).not.toContainText(Constants.UNDEFINED_TERM_NOTE)
+})
+
+test('a trivalent probability with zero true-plus-false mass is defined; a zero denominator is marked', async ({ page }) => {
+  await to_load(page)
+  await set_semantics(page, 'ers')
+  const constraint_test_ids = TestId.generic_multi_input('constraints')
+  await set_block_input(page, constraint_test_ids, ['Pr(A -> B) = 1', 'Pr(A) = 0'])
+  await find_model(page, 'sat')
+
+  const eval_test_ids = TestId.generic_multi_input('eval')
+  await set_block_input(page, eval_test_ids, ['Pr(B | A) = 1'])
+  const eval_block = get_multi_input_block(page, eval_test_ids, 0, 1)
+  await expect(eval_block.splits[0].output).toContainText('⊤', { timeout: DEFAULT_TIMEOUT })
+  await expect(eval_block.splits[0].output).not.toContainText(Constants.UNDEFINED_TERM_NOTE)
+
+  await set_block_input(page, eval_test_ids, ['1 / Pr(A) = 0'])
+  await expect(eval_block.splits[0].output).toContainText(Constants.UNDEFINED_TERM_NOTE, { timeout: DEFAULT_TIMEOUT })
+})
+
+test('a failed CCK solve does not leave the previous model on screen', async ({ page }) => {
+  await to_load(page)
+  await set_semantics(page, 'cck')
+  await constraint_input(page).fill('Pr(A) = 1 & Pr(~A) = 1')
+  await find_model(page, 'sat', DEFAULT_TIMEOUT)
+  await expect(page.getByTestId(TestId.model_table)).toBeVisible()
+
+  await constraint_input(page).fill('Pr(A v B v C v D v E v F v G v H) = 1')
+  await expect(page.getByTestId(TestId.find_model)).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
+  await page.getByTestId(TestId.find_model).click()
+  await expect(page.getByTestId(TestId.state_display_id)).toContainText('CCK mode supports at most 7 distinct sentence letters')
+  await expect(page.getByTestId(TestId.model_table)).toHaveCount(0)
+  await expect(page.getByText('Evaluate model')).toHaveCount(0)
+})
+
+test('many solves across the three semantic modes keep working', { tag: '@slow' }, async ({ page }) => {
+  test.setTimeout(5 * 60 * 1000)
+  await to_load(page)
+  await constraint_input(page).fill('Pr(A) = 1/2')
+  const find = page.getByTestId(TestId.find_model)
+  const state = page.getByTestId(TestId.state_display_id)
+  await expect(find).toBeEnabled({ timeout: DEFAULT_TIMEOUT })
+  // Every mode solves through the one shared Z3 context. Changing the mode
+  // invalidates the previous result, so each SAT below is a new solve.
+  for (let i = 0; i < 260; i++) {
+    await set_semantics(page, ALL_MODES[i % ALL_MODES.length])
+    await find.click()
+    await expect(state).toContainText(Constants.SAT, { timeout: DEFAULT_TIMEOUT })
+  }
+  await expect(page.locator('.global-error')).toBeHidden()
 })

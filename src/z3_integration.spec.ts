@@ -113,6 +113,26 @@ describe('parse_to_assignment', () => {
   })
 })
 
+describe('exact model values', () => {
+  test('integers beyond the safe range keep their exact digits', () => {
+    expect(parse_to_assignment(['/', '12345678901234567891.0', '100000000000000000000.0'])).toEqual({
+      tag: 'rational',
+      numerator: { tag: 'literal', value: 12345678901234567000, source: '12345678901234567891' },
+      denominator: { tag: 'literal', value: 100000000000000000000, source: '100000000000000000000' },
+    })
+    expect(parse_to_assignment('3.0')).toEqual({ tag: 'literal', value: 3 })
+    expect(model_assignment_output_to_string(parse_to_assignment(['/', '1.0', '3000000000000000000000000.0']))).toEqual('1 / 3000000000000000000000000')
+  })
+  test('large root-obj coefficients keep their exact digits', () => {
+    const parsed = parse_to_assignment(['root-obj', ['+', ['*', '100000000000000000', ['^', 'x', '2']], ['-', '12345678901234567']], '2'])
+    expect(parsed).toEqual({
+      tag: 'generic-root-obj', degree: 2, index: 2,
+      coefficients: [100000000000000000, 0, -12345678901234568],
+      coefficient_sources: ['100000000000000000', '0', '-12345678901234567'],
+    })
+  })
+})
+
 describe('model assignment display helpers', () => {
   test('rational denominator stringifies recursively', () => {
     const output: ModelAssignmentOutput = { tag: 'rational', numerator: { tag: 'literal', value: 3 }, denominator: { tag: 'literal', value: 16 } }
@@ -229,7 +249,8 @@ describe('WrappedSolver', () => {
       )
       ac.abort()
       expect(await result_promise).toEqual('slow-cancelled')
-      expect(performance.now() - start).toBeLessThan(100)
+      // The slow path fires after 20 ms; it must not wait for the 200 ms cleanup.
+      expect(performance.now() - start).toBeLessThan(190)
     })
   })
 })

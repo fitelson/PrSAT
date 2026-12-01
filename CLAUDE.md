@@ -79,6 +79,7 @@ The deploy script builds and uploads `dist/.` to the `trivalent` directory. The 
 
 ## Recent Work
 
+- 2026-12-01: Ported the December 2026 code-review fixes from classical PrSAT 3.0 to all three modes: one shared Z3 context (a context per solve exhausted Z3's memory after about 186 solves); a single Z3 reload per cancel with the old instance's threads stopped; lower-case-only real variables with `v_` SMT-LIB names and their values shown with the model; exact display of large values and quadratic irrationals; undefined-term marking in the evaluator; centralized Find Model enabling; stale-model, Backspace, file-load and typing-loss fixes; timeout message; parse-time exponent checks. Every mode solves through `WrappedSolver.solve_with_evaluator`; the ERS and CCK wrappers share `read_variable_assignments` and `some_definedness_condition_fails` from `src/z3_integration.ts`. ERS and CCK semantics are unchanged. See CHANGELOG.md.
 - 2026-06-24: Updated the header's PrSAT link to the project page `https://fitelson.org/PrSAT/`; current deployed app commit is `b623d0d`.
 - 2026-06-24: Deployed the public fork to `https://fitelson.org/PrSAT/trivalent/`.
 - 2026-06-24: Added the public header note with links to the PrSAT project page and Branden Fitelson, then made it a single paragraph.

@@ -23,7 +23,9 @@ import {
   expr_to_assignment,
   FancyEvaluatorOutput,
   PrSATResult,
+  read_variable_assignments,
   real_expr_to_arith,
+  some_definedness_condition_fails,
   WrappedSolver,
 } from './z3_integration'
 import { Context, Model } from 'z3-solver'
@@ -62,6 +64,13 @@ export const fancy_evaluate_constraint_or_real_expr_cooper = async <CtxKey exten
   const translated_c_or_re = translate_constraint_or_real_expr_cooper(tt, c_or_re)
   const index_to_eliminate = tt.n_states() - 1
 
+  // True when some denominator in the translated input is zero in this model.
+  // A trivalent probability is totalized (it is 1 when its true-plus-false
+  // mass is zero), so it never counts; only a division or a negative power
+  // the user wrote can be undefined.
+  const has_undefined_term = (): boolean =>
+    some_definedness_condition_fails(ctx, model, tt, div0_conditions_in_constraint_or_real_expr(translated_c_or_re))
+
   if (c_or_re.tag === 'constraint') {
     const translated = translate_constraint_cooper(tt, c_or_re.constraint)
     const guarded = guard_div0_conditions_in_constraint(translated)
@@ -72,20 +81,11 @@ export const fancy_evaluate_constraint_or_real_expr_cooper = async <CtxKey exten
     )
     if (eliminated.tag !== 'constraint') throw new Error('Expected constraint after elimination')
     const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true)
-    return { tag: 'bool-result', result: result.sexpr() === 'true' }
+    const is_true = result.sexpr() === 'true'
+    return has_undefined_term() ? { tag: 'bool-result', result: is_true, undefined_terms: true } : { tag: 'bool-result', result: is_true }
   }
 
-  for (const div0_constraint of div0_conditions_in_constraint_or_real_expr(translated_c_or_re)) {
-    const [_, eliminated_div0] = eliminate_state_variable_index_in_constraint_or_real_expr(
-      tt.n_states(),
-      index_to_eliminate,
-      { tag: 'constraint', constraint: div0_constraint },
-    )
-    if (eliminated_div0.tag !== 'constraint') throw new Error('Expected constraint after elimination')
-    const z3_expr = constraint_to_bool(ctx, model, eliminated_div0.constraint)
-    const result = model.eval(z3_expr, true)
-    if (result.sexpr() === 'false') return { tag: 'div0' }
-  }
+  if (has_undefined_term()) return { tag: 'div0' }
 
   const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(
     tt.n_states(),
@@ -151,6 +151,7 @@ export const pr3_sat_wrapped = async (
     if (elim_var_value.tag !== 'result') {
       throw new Error('Oh no error when trying to calculate eliminated variable!')
     }
+    const variable_assignments = await read_variable_assignments(tt, result.evaluate)
 
     return {
       method: 'pr3',
@@ -160,6 +161,7 @@ export const pr3_sat_wrapped = async (
       solver_output: {
         ...result,
         state_assignments: { ...result.state_assignments, [index_to_eliminate]: elim_var_value.result },
+        variable_assignments,
       },
     }
   }

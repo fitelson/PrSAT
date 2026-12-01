@@ -112,6 +112,9 @@ export class LetterSet {
 export const MAX_TRUTH_TABLE_STATES = 4096
 export const MAX_TRUTH_TABLE_LETTERS = 12
 export const MAX_ABS_SOLVER_EXPONENT = 1024
+// Powers are expanded into repeated products, and nested powers multiply.
+// This bounds the number of base copies one power may expand to.
+export const MAX_POWER_EXPANSION = 65536
 
 export class TruthTable {
   private readonly letter_ids: SentenceMap['letter'][]
@@ -772,7 +775,7 @@ export const div0_conditions_in_constraint_or_real_expr = (c_or_re: ConstraintOr
   }
 }
 
-const signed_integer_literal_value = (expr: RealExpr): number | undefined => {
+export const signed_integer_literal_value = (expr: RealExpr): number | undefined => {
   if (expr.tag === 'literal' && Number.isSafeInteger(expr.value)) {
     return expr.value
   } else if (expr.tag === 'negative' && expr.expr.tag === 'literal' && Number.isSafeInteger(expr.expr.value)) {
@@ -910,9 +913,9 @@ export const guard_div0_conditions_in_constraint = (constraint: Constraint): Con
   } else if (constraint.tag === 'conditional') {
     return cor(cnot(sub(constraint.left)), sub(constraint.right))
   } else if (constraint.tag === 'biconditional') {
-    const left = sub(constraint.left)
-    const right = sub(constraint.right)
-    return cand(cor(cnot(left), right), cor(cnot(right), left))
+    // Each side is guarded once. Writing this as two conditionals would copy
+    // both sides and double the output for every nested biconditional.
+    return { tag: 'biconditional', left: sub(constraint.left), right: sub(constraint.right) }
   } else {
     return fallthrough('guard_div0_conditions_in_constraint', constraint)
   }
@@ -1063,7 +1066,7 @@ const translate_constraints_to_smtlib = (tt: TruthTable, index_to_eliminate: num
   smtlib_lines.push(['set-logic', 'QF_NRA'])
 
   for (const rv of tt.variables.real) {
-    const declaration = ['declare-const', rv, 'Real']
+    const declaration = ['declare-const', real_variable_id(rv), 'Real']
     smtlib_lines.push(declaration)
   }
 
@@ -1375,6 +1378,65 @@ export const state_index_id = (state_index: number): string => {
   return `a_${state_index + 1}`
 }
 
+// User variables get a prefix in solver input so that a name such as `and`,
+// `or` or `true` cannot collide with an SMT-LIB builtin.
+export const real_variable_id = (id: string): string => {
+  return `v_${id}`
+}
+
+// Number of copies of leaf terms that expanding the powers in `expr` produces.
+const power_expansion_cost = (expr: RealExpr): number => {
+  if (expr.tag === 'literal' || expr.tag === 'variable' || expr.tag === 'probability' || expr.tag === 'given_probability') {
+    return 1
+  } else if (expr.tag === 'state_variable_sum') {
+    return Math.max(1, expr.indices.length)
+  } else if (expr.tag === 'negative') {
+    return power_expansion_cost(expr.expr)
+  } else if (expr.tag === 'power') {
+    const exponent = signed_integer_literal_value(expr.exponent)
+    return Math.max(1, Math.abs(exponent ?? 1)) * power_expansion_cost(expr.base)
+  } else if (expr.tag === 'divide') {
+    return power_expansion_cost(expr.numerator) + power_expansion_cost(expr.denominator)
+  } else if (expr.tag === 'ite') {
+    // The trivalent translations write a probability as
+    // `ite(denominator = 0, 1, numerator / denominator)`, and every copy of
+    // the power's base repeats all three parts.
+    return constraint_power_expansion_cost(expr.condition) + power_expansion_cost(expr.then_expr) + power_expansion_cost(expr.else_expr)
+  } else {
+    return power_expansion_cost(expr.left) + power_expansion_cost(expr.right)
+  }
+}
+
+const constraint_power_expansion_cost = (constraint: Constraint): number => {
+  if (constraint.tag === 'negation') {
+    return constraint_power_expansion_cost(constraint.constraint)
+  } else if (
+    constraint.tag === 'conjunction' ||
+    constraint.tag === 'disjunction' ||
+    constraint.tag === 'conditional' ||
+    constraint.tag === 'biconditional'
+  ) {
+    return constraint_power_expansion_cost(constraint.left) + constraint_power_expansion_cost(constraint.right)
+  } else {
+    return power_expansion_cost(constraint.left) + power_expansion_cost(constraint.right)
+  }
+}
+
+// Shared by the solver translation and the model evaluator.
+export const checked_integer_exponent = (base: RealExpr, exponent: RealExpr): number => {
+  const exp = signed_integer_literal_value(exponent)
+  if (exp === undefined) {
+    throw new Error('Exponentiation requires an integer literal exponent.')
+  }
+  if (Math.abs(exp) > MAX_ABS_SOLVER_EXPONENT) {
+    throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exp}.`)
+  }
+  if (Math.abs(exp) * power_expansion_cost(base) > MAX_POWER_EXPANSION) {
+    throw new Error(`Nested exponents multiply: this power expands to more than ${MAX_POWER_EXPANSION} terms.`)
+  }
+  return exp
+}
+
 export const real_expr_to_smtlib = (expr: RealExpr): S => {
   const flatten_children = (tag: 'plus' | 'multiply', constraint: RealExpr, acc: S[] = []): S[] => {
     if (constraint.tag === tag) {
@@ -1414,14 +1476,7 @@ export const real_expr_to_smtlib = (expr: RealExpr): S => {
       }
     }
 
-    const exp = signed_integer_literal_value(exponent)
-
-    if (exp === undefined) {
-      throw new Error('Exponentiation in solver input requires an integer literal exponent.')
-    }
-    if (Math.abs(exp) > MAX_ABS_SOLVER_EXPONENT) {
-      throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exp}.`)
-    }
+    const exp = checked_integer_exponent(base, exponent)
     if (exp < 0) {
       return ['/', '1', product(Array.from({ length: -exp }, () => base_s))]
     }
@@ -1431,7 +1486,7 @@ export const real_expr_to_smtlib = (expr: RealExpr): S => {
   if (expr.tag === 'literal') {
     return literal_to_smtlib(expr)
   } else if (expr.tag === 'variable') {
-    return expr.id
+    return real_variable_id(expr.id)
   } else if (expr.tag === 'negative') {
     return ['-', real_expr_to_smtlib(expr.expr)]
   } else if (expr.tag === 'probability' || expr.tag === 'given_probability') {

@@ -1,7 +1,7 @@
 import P from 'parsimmon'
 import { BINARY_LEFT, BINARY_RIGHT, make_parser, operators, PREFIX } from "./parsimmon_expr"
 import { clause, default_clause, match_s, S, spv } from "./s"
-import { sentence_builder, real_expr_builder, constraint_builder, possible_constraint_connectives, possible_sentence_connectives } from './pr_sat'
+import { sentence_builder, real_expr_builder, constraint_builder, possible_constraint_connectives, possible_sentence_connectives, signed_integer_literal_value } from './pr_sat'
 import { assert_result, Res } from './utils'
 import { ConstraintOrRealExpr, PrSat, RealExprMap } from './types'
 
@@ -12,6 +12,8 @@ type Constraint = PrSat['Constraint']
 const { val, letter, not, and, or, imp, iff } = sentence_builder
 const { lit, neg, power, multiply, divide, plus, minus, pr, cpr, vbl } = real_expr_builder
 const { eq, neq, lt, lte, gt, gte, cnot, cand, cor, cimp, ciff } = constraint_builder
+
+class InvalidExponentError extends Error {}
 
 const finish_real_expr_parse = (s: S): RealExpr => {
   const a = spv('a')
@@ -28,6 +30,11 @@ const finish_real_expr_parse = (s: S): RealExpr => {
       ['Exponentiate', a, b],
       (m) => {
         const exp = finish_real_expr_parse(m('b'))
+        // The solver expands powers into products, so only integer literal
+        // exponents are meaningful. Reject the rest here, not at solve time.
+        if (signed_integer_literal_value(exp) === undefined) {
+          throw new InvalidExponentError('exponent must be an integer literal')
+        }
         return power(finish_real_expr_parse(m('a')), exp)
       }) ,
     clause<{ a: 's', b: 's' }, RealExpr>({ a: 's', b: 's' },
@@ -134,7 +141,9 @@ const ConstraintLang = P.createLanguage({
     r.ProbabilityLead.then(P.optWhitespace).then(r.Sentence).skip(P.optWhitespace).skip(P.string(')'))
       .map((s) => pr(s)),
     P.regexp(/[0-9]+(\.[0-9]+)?/).map(parse_numeric_literal),
-    P.regexp(/[A-Za-z]+/).map((n) => vbl(n)),
+    // Real variables are lower-case words. An upper-case letter here is almost
+    // always a sentence letter missing its `Pr(...)`, so it is a syntax error.
+    P.regexp(/[a-z]+/).map((n) => vbl(n)),
     // P.regexp(/[0-9]+/).map((n) => parseInt(n)),
   ),
   PreRealExpr: (r) => make_parser(
@@ -145,7 +154,16 @@ const ConstraintLang = P.createLanguage({
       { type: BINARY_LEFT, ops: operators({ Multiply: '*', Divide: '/' }) },
       { type: BINARY_LEFT, ops: operators({ Add: '+', Subtract: '-' }) },
     ]),
-  RealExpr: (r) => r.PreRealExpr.map(finish_real_expr_parse),
+  RealExpr: (r) => r.PreRealExpr.chain((s) => {
+    try {
+      return P.of(finish_real_expr_parse(s))
+    } catch (e) {
+      if (e instanceof InvalidExponentError) {
+        return P.fail(e.message)
+      }
+      throw e
+    }
+  }),
 
   Sentence: (r) => r.SIff,
   SIff: (r) => right_assoc_binary(r.SImp, stag_to_c_parser('biconditional').result(iff)),
@@ -169,8 +187,26 @@ const parse_error_to_string = (error: P.Failure): string => {
   return `At column ${error.index.column}\nexpected ${error.expected.join(' ')}`
 }
 
+const TOO_DEEP_MESSAGE = 'Input is too long or too deeply nested to parse.'
+
+// The parser is recursive, so an extremely long or deeply nested line can
+// exhaust the call stack. Report that as an ordinary parse error.
+const parse_guarding_stack = <T>(parser: P.Parser<T>, input: string): P.Result<T> | undefined => {
+  try {
+    return parser.parse(input)
+  } catch (e) {
+    if (e instanceof RangeError) {
+      return undefined
+    }
+    throw e
+  }
+}
+
 const parser_to_parse_func = <T>(parser: P.Parser<T>) => (input: string): Res<T, string> => {
-  const parsed = parser.parse(input)
+  const parsed = parse_guarding_stack(parser, input)
+  if (parsed === undefined) {
+    return [false, TOO_DEEP_MESSAGE]
+  }
   if (!parsed.status) {
     return [false, parse_error_to_string(parsed)]
   } else {
@@ -196,7 +232,10 @@ const ConstraintOrRealExprParser = P.alt(
 )
 
 export const parse_constraint_or_real_expr = (input: string): Res<ConstraintOrRealExpr, string> => {
-  const parsed = ConstraintOrRealExprParser.parse(input)
+  const parsed = parse_guarding_stack(ConstraintOrRealExprParser, input)
+  if (parsed === undefined) {
+    return [false, TOO_DEEP_MESSAGE]
+  }
   if (!parsed.status) {
     return [false, parse_error_to_string(parsed)]
   } else {
