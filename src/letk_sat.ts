@@ -17,6 +17,7 @@ import {
   constraint_to_bool,
   expr_to_assignment,
   FancyEvaluatorOutput,
+  ModelAssignmentOutput,
   PrSATResult,
   real_expr_to_arith,
   WrappedSolver,
@@ -45,22 +46,31 @@ export const fancy_evaluate_constraint_or_real_expr_letk = async <CtxKey extends
   const translated_input = translate_constraint_or_real_expr_letk(table, input)
   const index_to_eliminate = table.n_states() - 1
 
+  // True when some denominator anywhere in the input is zero in this model.
+  const has_undefined_term = (): boolean => {
+    for (const div0_constraint of div0_conditions_in_constraint_or_real_expr(translated_input)) {
+      const [, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(
+        table.n_states(), index_to_eliminate, { tag: 'constraint', constraint: div0_constraint },
+      )
+      if (eliminated.tag !== 'constraint') throw new Error('Expected LET_K+ division guard after elimination')
+      // true = model completion, so the eliminated state can be evaluated.
+      if (model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true).sexpr() === 'false') return true
+    }
+    return false
+  }
+
   if (translated_input.tag === 'constraint') {
     const guarded = guard_div0_conditions_in_constraint(translated_input.constraint)
     const [, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(
       table.n_states(), index_to_eliminate, { tag: 'constraint', constraint: guarded },
     )
     if (eliminated.tag !== 'constraint') throw new Error('Expected LET_K+ constraint after elimination')
-    return { tag: 'bool-result', result: model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true).sexpr() === 'true' }
+    const is_true = model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true).sexpr() === 'true'
+    // The flag tells the display that a zero denominator decided or affected the result.
+    return has_undefined_term() ? { tag: 'bool-result', result: is_true, undefined_terms: true } : { tag: 'bool-result', result: is_true }
   }
 
-  for (const div0_constraint of div0_conditions_in_constraint_or_real_expr(translated_input)) {
-    const [, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(
-      table.n_states(), index_to_eliminate, { tag: 'constraint', constraint: div0_constraint },
-    )
-    if (eliminated.tag !== 'constraint') throw new Error('Expected LET_K+ division guard after elimination')
-    if (model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true).sexpr() === 'false') return { tag: 'div0' }
-  }
+  if (has_undefined_term()) return { tag: 'div0' }
 
   const [, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(
     table.n_states(), index_to_eliminate, translated_input,
@@ -118,6 +128,15 @@ export const letk_sat_wrapped = async (
   if (result.status === 'sat') {
     const eliminated_value = await result.evaluate(table, { tag: 'real_expr', real_expr: redefinition })
     if (eliminated_value.tag !== 'result') throw new Error('Unable to calculate the eliminated LET_K+ state')
+
+    // Values of the user's real variables, shown with the model.
+    const variable_assignments: Record<string, ModelAssignmentOutput> = {}
+    for (const id of table.variables.real) {
+      const value = await result.evaluate(table, { tag: 'real_expr', real_expr: { tag: 'variable', id } })
+      if (value.tag !== 'result') throw new Error(`Unable to read the value of variable '${id}' from the model.`)
+      variable_assignments[id] = value.result
+    }
+
     return {
       method: 'twist',
       semantics: 'twist-letk',
@@ -126,6 +145,7 @@ export const letk_sat_wrapped = async (
       solver_output: {
         ...result,
         state_assignments: { ...result.state_assignments, [index_to_eliminate]: eliminated_value.result },
+        variable_assignments,
       },
     }
   }

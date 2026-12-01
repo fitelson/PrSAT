@@ -1,6 +1,6 @@
 # TwistPrSAT project status
 
-Updated: 2026-08-27
+Updated: 2026-12-01 (test counts; the December 2026 review fixes are in CHANGELOG.md)
 
 ## Current implementation
 
@@ -58,8 +58,8 @@ Updated: 2026-08-27
 
 - TypeScript and ESLint: passed.
 - Production build: passed.
-- Vitest: 608 passed, 1 skipped, 1 todo across 14 files.
-- Chromium Playwright: 22 passed, 1 intentionally skipped.
+- Vitest: 655 passed, 1 skipped, 1 todo across 15 files.
+- Chromium Playwright: 32 passed, 1 intentionally skipped.
 - Production dependency audit: 0 vulnerabilities.
 - Live HTTP and asset checks: passed with HTTP 200 and required COOP/COEP
   headers.

@@ -56,7 +56,8 @@ describe('solver hardening', () => {
     )
     ac.abort()
     expect(await result).toBe('slow-cancelled')
-    expect(performance.now() - start).toBeLessThan(100)
+    // The slow path fires after 20 ms; it must not wait for the 200 ms cleanup.
+    expect(performance.now() - start).toBeLessThan(190)
   })
 
   test('truth tables and powers reject resource-exhausting inputs', () => {

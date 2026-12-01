@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { sentence_builder, real_expr_builder, constraint_builder, sentence_to_random_string, real_expr_to_string, constraint_to_random_string } from './pr_sat'
-import { assert_parse_constraint, assert_parse_real_expr, assert_parse_sentence } from './parser'
+import { assert_parse_constraint, assert_parse_real_expr, assert_parse_sentence, parse_constraint, parse_constraint_or_real_expr, parse_real_expr } from './parser'
 import { Random } from './random'
 import { PrSat, PrSatFuncs } from './types'
 import { FuzzerOptions } from './tag_map'
@@ -17,7 +17,9 @@ const [A, B, C] = [letter('A'), letter('B'), letter('C')]
 const [D, E, F] = [letter('D'), letter('E'), letter('F')]
 
 const shared_random = new Random()
-const fuzz_options: FuzzerOptions<any, any> = { target_depth: 6, exclude: { RealExpr: ['state_variable_sum', 'ite'] } }
+// Powers are excluded: the fuzzer generates arbitrary exponents, and only integer literal exponents parse.
+// `ite` is an internal form with no surface syntax.
+const fuzz_options: FuzzerOptions<any, any> = { target_depth: 6, exclude: { RealExpr: ['state_variable_sum', 'ite', 'power'] } }
 const fuzzers = PrSatFuncs.first_order().fuzzers(shared_random)
 
 describe('parse', () => {
@@ -73,13 +75,12 @@ describe('parse', () => {
     test_left_assoc('*', multiply)
     test_left_assoc('/', divide)
     test_parse('40^30', power(lit(40), lit(30)))
-    test_parse('40^(30 + 10)', power(lit(40), plus(lit(30), lit(10))))
     test_parse('40       ^               30', power(lit(40), lit(30)))
     test_parse('-40 ^ 30', neg(power(lit(40), lit(30))))
     test_parse('1 * 2 / 3 * 4', multiply(divide(multiply(lit(1), lit(2)), lit(3)), lit(4)))
     test_parse('2^(-3)', power(lit(2), neg(lit(3))))
-    test_parse('68479.42137390701 / -GSF', divide(lit(68479.42137390701), neg(vbl('GSF'))))
-    test_parse('(OSB - -62076.49847564241) * 18062.68360562343', multiply(minus(vbl('OSB'), neg(lit(62076.49847564241))), lit(18062.68360562343)))
+    test_parse('68479.42137390701 / -gsf', divide(lit(68479.42137390701), neg(vbl('gsf'))))
+    test_parse('(osb - -62076.49847564241) * 18062.68360562343', multiply(minus(vbl('osb'), neg(lit(62076.49847564241))), lit(18062.68360562343)))
     test_parse('-21.592482924461365^2', neg(power(lit(21.592482924461365), lit(2))))
     test_parse('Pr(A)', pr(A))
     test_parse('Pr(A & B & C)', pr(and(A, and(B, C))))
@@ -96,6 +97,68 @@ describe('parse', () => {
     test_parse('p(C)^2 / P(B)^3', divide(power(pr(C), lit(2)), power(pr(B), lit(3))))
     test_parse('p(A | B)', cpr(A, B))
     test_parse('p(A & B | B → C)', cpr(and(A, B), imp(B, C)))
+    test_parse('x^(-2)', power(vbl('x'), neg(lit(2))))
+    test.each(['40^(30 + 10)', 'x^2^3', 'x^(1/2)', '2^x', 'x^-2'])('rejects the non-literal exponent in %s', (input) => {
+      expect(parse_real_expr(input)[0]).toBe(false)
+    })
+    test.each(['B', 'Pr(A) + B', 'Xy', 'xY'])('rejects the upper-case variable in %s', (input) => {
+      expect(parse_real_expr(input)[0]).toBe(false)
+    })
+  })
+  describe('robustness', () => {
+    test('an upper-case letter outside Pr(...) is a syntax error, not a variable', () => {
+      expect(parse_constraint('Pr(A) > B')[0]).toBe(false)
+      expect(parse_constraint('A = 1/2')[0]).toBe(false)
+      expect(parse_constraint('Pr(A) > x')[0]).toBe(true)
+    })
+    test('very long or deeply nested input is a parse error, not a crash', () => {
+      const long = Array.from({ length: 20000 }, () => 'Pr(A) = 1').join(' & ')
+      const deep = `${'('.repeat(20000)}Pr(A) = 1${')'.repeat(20000)}`
+      for (const input of [long, deep]) {
+        const constraint = parse_constraint(input)
+        const either = parse_constraint_or_real_expr(input)
+        // Either it parses or it reports an error; it must not throw.
+        if (!constraint[0]) expect(typeof constraint[1]).toBe('string')
+        if (!either[0]) expect(typeof either[1]).toBe('string')
+      }
+      expect(parse_constraint(deep)).toEqual([false, 'Input is too long or too deeply nested to parse.'])
+    })
+  })
+  describe('lower-case connective words and real variables', () => {
+    // The sentence language has the lower-case connective words `o`, `cnot`
+    // and `v`; real variables are lower-case words too. Sentences occur only
+    // inside Pr(...) and variables only outside it, so neither can capture
+    // the other.
+    const reliable = sentence_builder.reliable
+    const classical_not = (s: Sentence): Sentence => imp(s, val(false))
+    test('o, cnot and v stay connectives inside Pr(...)', () => {
+      expect(assert_parse_real_expr('Pr(oA)')).toEqual(pr(reliable(A)))
+      expect(assert_parse_real_expr('Pr(o A)')).toEqual(pr(reliable(A)))
+      expect(assert_parse_real_expr('Pr(○A)')).toEqual(pr(reliable(A)))
+      expect(assert_parse_real_expr('Pr(cnot A)')).toEqual(pr(classical_not(A)))
+      expect(assert_parse_real_expr('Pr(cnotA)')).toEqual(pr(classical_not(A)))
+      expect(assert_parse_real_expr('Pr(∼A)')).toEqual(pr(classical_not(A)))
+      expect(assert_parse_real_expr('Pr(A v oB)')).toEqual(pr(or(A, reliable(B))))
+      expect(assert_parse_real_expr('Pr(AvB)')).toEqual(pr(or(A, B)))
+      expect(assert_parse_real_expr('Pr(oAvcnotB)')).toEqual(pr(or(reliable(A), classical_not(B))))
+      expect(assert_parse_real_expr('Pr(cnot (A v ~A) | oA)')).toEqual(cpr(classical_not(or(A, not(A))), reliable(A)))
+    })
+    test('a real variable does not swallow the v disjunction', () => {
+      expect(assert_parse_constraint('x = 1 v y = 2')).toEqual(cor(eq(vbl('x'), lit(1)), eq(vbl('y'), lit(2))))
+      expect(assert_parse_constraint('Pr(A) = x v Pr(oA) = y')).toEqual(cor(eq(pr(A), vbl('x')), eq(pr(reliable(A)), vbl('y'))))
+      expect(assert_parse_constraint('x = y v v = o')).toEqual(cor(eq(vbl('x'), vbl('y')), eq(vbl('v'), vbl('o'))))
+      expect(assert_parse_constraint('Pr(A v B) = x v x = 1')).toEqual(cor(eq(pr(or(A, B)), vbl('x')), eq(vbl('x'), lit(1))))
+      expect(assert_parse_constraint('Pr(oA v cnot A) > x v o = 1')).toEqual(cor(gt(pr(or(reliable(A), classical_not(A))), vbl('x')), eq(vbl('o'), lit(1))))
+    })
+    test('o, cnot and v are ordinary variable names outside Pr(...)', () => {
+      expect(assert_parse_constraint('o + cnot = v')).toEqual(eq(plus(vbl('o'), vbl('cnot')), vbl('v')))
+      expect(assert_parse_real_expr('o * Pr(oA)')).toEqual(multiply(vbl('o'), pr(reliable(A))))
+      expect(assert_parse_real_expr('Pr(cnot A) - cnot')).toEqual(minus(pr(classical_not(A)), vbl('cnot')))
+    })
+    test.each(['Pr(a) = 1', 'Pr(x v A) = 1', 'Pr(A) = oA', 'oA = 1', 'cnot A = 1', 'Pr(A) > B', 'A v B', 'Pr(A) = 1 v B'])(
+      'rejects %s: variables and sentence letters do not mix', (input) => {
+        expect(parse_constraint(input)[0]).toBe(false)
+      })
   })
   describe('Constraint', () => {
     const parse = assert_parse_constraint
