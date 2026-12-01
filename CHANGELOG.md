@@ -1,5 +1,20 @@
 # TwistPrSAT changelog
 
+## 2026-12-01 — Toolchain refresh
+
+- Refreshed the build and test toolchain to the PrSAT family versions: Vite 8.4.0,
+  Vitest 5.1.2, Playwright 1.65.1, ESLint 10.16.0, typescript-eslint 8.74.0,
+  jsdom 31.0.1 and @types/node 26.6.11, with compatible transitive dev-dependency
+  updates; npm pin 12.2.3.
+- Moved to the family TypeScript setup: native compiler 7.0.2 for builds, with
+  the TypeScript 6.0.3 API for typed lint. Two type-only source edits were
+  needed: an explicit `Res<number, EvaluationError>` return type on the division
+  evaluator callback.
+- Runtime dependencies are unchanged (z3-solver 5.4.1, engine 5.4.1.0).
+- Checks: build, lint, 608 unit tests and 22 Chromium tests pass; the built
+  package passes the engine/SAT/UNSAT browser probe; npm audit reports zero
+  vulnerabilities.
+
 ## 2026-08-27 — Twist-only public release
 
 - Implemented exact six-valued `LET_K+` semantics and base-six truth tables.
