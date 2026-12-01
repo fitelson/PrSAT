@@ -3,7 +3,7 @@ import { el, math_el, tel } from "./el";
 import { assert, assert_exists, fallthrough, sleep } from "./utils";
 import { parse_constraint, parse_constraint_or_real_expr } from "./parser";
 import { constraint_to_string, letter_string, TruthTable, variables_in_constraints } from "./pr_sat";
-import { FancyEvaluatorOutput, init_z3, ModelAssignmentOutput, pr_sat_wrapped, PrSATResult, WrappedSolver, WrappedSolverResult } from "./z3_integration";
+import { exact_coefficients, FancyEvaluatorOutput, init_z3, literal_text, ModelAssignmentOutput, pr_sat_wrapped, PrSATResult, WrappedSolver, WrappedSolverResult } from "./z3_integration";
 import { s_to_string } from "./s";
 import { ConstraintOrRealExpr, PrSat } from "./types";
 import { InputBlockLogic } from "./display_logic";
@@ -570,24 +570,24 @@ const hasMathMLSupport = () => {
 //   return { element, all_constraints, get_fields, set_fields, refresh }
 // }
 
-const display_polynomial_coefficient = (c: number): Node => {
-  if (c < 0) {
+const display_polynomial_coefficient = (c: bigint): Node => {
+  if (c < 0n) {
     return math_el('mrow', {}, math_el('mo', {}, '-'), math_el('mi', {}, (-c).toString()))
   } else {
     return math_el('mi', {}, c.toString())
   }
 }
 
-const display_polynomial_term = (c: number, degree: number): Node => {
-  assert(c !== 0, 'coefficient === zero so it shouldn\'t be displayed!')
+const display_polynomial_term = (c: bigint, degree: number): Node => {
+  assert(c !== 0n, 'coefficient === zero so it shouldn\'t be displayed!')
   const dc = display_polynomial_coefficient
   if (degree === 0) {
     return dc(c)
   } else if (degree === 1) {
     const x = math_el('mi', {}, 'x')
-    if (c === 1) {
+    if (c === 1n) {
       return x
-    } else if (c === -1) {
+    } else if (c === -1n) {
       return math_el('mrow', {}, math_el('mo', {}, '-'), x)
     } else {
       const m = math_el('mo', {}, '*')
@@ -595,10 +595,10 @@ const display_polynomial_term = (c: number, degree: number): Node => {
     }
   } else {
     // degree ≥ 2.
-    const x = math_el('msup', {}, math_el('mi', {}, 'x'), dc(degree))
-    if (c === 1) {
+    const x = math_el('msup', {}, math_el('mi', {}, 'x'), dc(BigInt(degree)))
+    if (c === 1n) {
       return x
-    } else if (c === -1) {
+    } else if (c === -1n) {
       return math_el('mrow', {}, math_el('mo', {}, '-'), x)
     } else {
       const m = math_el('mo', {}, '*')
@@ -607,12 +607,12 @@ const display_polynomial_term = (c: number, degree: number): Node => {
   }
 }
 
-const display_polynomial = (coefficients: number[]): Node => {
+const display_polynomial = (coefficients: bigint[]): Node => {
   const cs = coefficients
   const final_node = math_el('mrow', {})
   const terms = cs
     .map((c, index) => ({ c, degree: cs.length - index - 1 }))
-    .filter(({ c }) => c !== 0)
+    .filter(({ c }) => c !== 0n)
 
   if (terms.length === 0) {
     return math_el('mn', {}, '0')
@@ -622,18 +622,22 @@ const display_polynomial = (coefficients: number[]): Node => {
     if (index === 0) {
       final_node.appendChild(display_polynomial_term(c, degree))
     } else {
-      final_node.appendChild(math_el('mo', {}, c < 0 ? '-' : '+'))
-      final_node.appendChild(display_polynomial_term(Math.abs(c), degree))
+      final_node.appendChild(math_el('mo', {}, c < 0n ? '-' : '+'))
+      final_node.appendChild(display_polynomial_term(c < 0n ? -c : c, degree))
     }
   }
   return final_node
 }
 
-// Helper functions for simplifying quadratic roots
-const gcd = (a: number, b: number): number => {
-  a = Math.abs(a)
-  b = Math.abs(b)
-  while (b !== 0) {
+// Helper functions for simplifying quadratic roots. Everything is done in
+// BigInt: Z3's coefficients can exceed what a double holds exactly, and the
+// displayed radical must equal the root, not approximate it.
+const big_abs = (n: bigint): bigint => n < 0n ? -n : n
+
+const gcd = (a: bigint, b: bigint): bigint => {
+  a = big_abs(a)
+  b = big_abs(b)
+  while (b !== 0n) {
     const t = b
     b = a % b
     a = t
@@ -641,35 +645,60 @@ const gcd = (a: number, b: number): number => {
   return a
 }
 
-const gcd3 = (a: number, b: number, c: number): number => gcd(gcd(a, b), c)
+const gcd3 = (a: bigint, b: bigint, c: bigint): bigint => gcd(gcd(a, b), c)
 
-// Extract largest perfect square factor: returns [k, m] where n = k² * m and m is square-free
-const extractPerfectSquare = (n: number): [number, number] => {
-  if (n <= 0) return [0, 0]
-  let k = 1
+// Floor of the square root of a non-negative integer.
+const integer_sqrt = (n: bigint): bigint => {
+  if (n < 2n) return n
+  let x = BigInt(Math.floor(Math.sqrt(Number(n))))
+  while (x * x > n) x -= 1n
+  while ((x + 1n) * (x + 1n) <= n) x += 1n
+  return x
+}
+
+// Trial division stops here so a huge discriminant cannot freeze the page.
+const SQUARE_FACTOR_TRIAL_LIMIT = 100_000n
+
+// Returns [k, m] with n = k² * m exactly. m is square-free unless its only
+// remaining square factors are larger than the trial limit.
+const extractPerfectSquare = (n: bigint): [bigint, bigint] => {
+  if (n <= 0n) return [0n, 0n]
+  let k = 1n
   let m = n
-  for (let i = 2; i * i <= m; i++) {
-    while (m % (i * i) === 0) {
+  for (let i = 2n; i * i <= m && i <= SQUARE_FACTOR_TRIAL_LIMIT; i++) {
+    const square = i * i
+    while (m % square === 0n) {
       k *= i
-      m /= (i * i)
+      m /= square
     }
+  }
+  const root = integer_sqrt(m)
+  if (root * root === m) {
+    k *= root
+    m = 1n
   }
   return [k, m]
 }
 
 type SimplifiedQuadratic = {
   // Represents (numeratorConstant + numeratorSqrtCoeff * √squareFree) / denominator
-  numeratorConstant: number
-  numeratorSqrtCoeff: number
-  squareFree: number
-  denominator: number
+  numeratorConstant: bigint
+  numeratorSqrtCoeff: bigint
+  squareFree: bigint
+  denominator: bigint
   decimalValue: number
 }
 
+// Decimal value of root number `index` (1 = smaller, 2 = larger) of ax² + bx + c.
+const quadratic_root_decimal = (a: number, b: number, c: number, index: number): number => {
+  const sign = index === 1 ? -1 : 1
+  return (-b + sign * Math.sqrt(b * b - 4 * a * c)) / (2 * a)
+}
+
 // Simplify (-b ± √(b² - 4ac)) / 2a
-const simplifyQuadraticRoot = (a: number, b: number, c: number, index: number): SimplifiedQuadratic => {
-  const discriminant = b * b - 4 * a * c
-  if (discriminant < 0) {
+const simplifyQuadraticRoot = (a: bigint, b: bigint, c: bigint, index: number): SimplifiedQuadratic => {
+  const discriminant = b * b - 4n * a * c
+  if (discriminant < 0n) {
     throw new Error('Negative discriminant - complex roots')
   }
 
@@ -677,70 +706,75 @@ const simplifyQuadraticRoot = (a: number, b: number, c: number, index: number): 
   // √discriminant = sqrtFactor * √squareFree
 
   // Root is (-b ± sqrtFactor * √squareFree) / (2a)
-  const sign = index === 1 ? -1 : 1
+  const sign = index === 1 ? -1n : 1n
   let numeratorConstant = -b
   let numeratorSqrtCoeff = sign * sqrtFactor
-  let denominator = 2 * a
+  let denominator = 2n * a
 
   // Handle negative denominator (keep it positive)
-  if (denominator < 0) {
+  if (denominator < 0n) {
     numeratorConstant = -numeratorConstant
     numeratorSqrtCoeff = -numeratorSqrtCoeff
     denominator = -denominator
   }
 
   // Find GCD and simplify
-  const g = gcd3(Math.abs(numeratorConstant), Math.abs(numeratorSqrtCoeff), denominator)
-  numeratorConstant /= g
-  numeratorSqrtCoeff /= g
-  denominator /= g
+  const g = gcd3(numeratorConstant, numeratorSqrtCoeff, denominator)
+  if (g > 1n) {
+    numeratorConstant /= g
+    numeratorSqrtCoeff /= g
+    denominator /= g
+  }
 
-  // Compute decimal value
-  const decimalValue = (-b + sign * Math.sqrt(discriminant)) / (2 * a)
+  // Approximate value, computed from the simplified exact form.
+  const decimalValue = (Number(numeratorConstant) + Number(numeratorSqrtCoeff) * Math.sqrt(Number(squareFree))) / Number(denominator)
 
   return { numeratorConstant, numeratorSqrtCoeff, squareFree, denominator, decimalValue }
 }
 
 const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
-  const quad_root_to_display = (aCoeff: number, bCoeff: number, cCoeff: number, index: number): Node => {
+  const quad_root_to_display = (aCoeff: bigint, bCoeff: bigint, cCoeff: bigint, index: number): Node => {
     assert(index === 1 || index === 2, `Expected root-obj index to equal 1 or 2!\nactual: ${index}`)
     const { numeratorConstant, numeratorSqrtCoeff, squareFree, denominator, decimalValue } =
       simplifyQuadraticRoot(aCoeff, bCoeff, cCoeff, index)
 
     // Special case: discriminant is a perfect square (squareFree === 1) - result is rational
-    if (squareFree === 1) {
-      const rationalValue = (numeratorConstant + numeratorSqrtCoeff) / denominator
-      if (Number.isInteger(rationalValue)) {
-        return math_el('mn', {}, rationalValue.toString())
+    if (squareFree === 1n) {
+      const numerator = numeratorConstant + numeratorSqrtCoeff
+      const common = gcd(numerator, denominator)
+      const reduced_numerator = common > 1n ? numerator / common : numerator
+      const reduced_denominator = common > 1n ? denominator / common : denominator
+      if (reduced_denominator === 1n) {
+        return math_el('mn', {}, reduced_numerator.toString())
       }
       return math_el('mfrac', {},
-        math_el('mn', {}, (numeratorConstant + numeratorSqrtCoeff).toString()),
-        math_el('mn', {}, denominator.toString()))
+        math_el('mn', {}, reduced_numerator.toString()),
+        math_el('mn', {}, reduced_denominator.toString()))
     }
 
     // Build the sqrt part: √squareFree or coefficient * √squareFree
     const sqrtPart = math_el('msqrt', {}, math_el('mn', {}, squareFree.toString()))
-    const absSqrtCoeff = Math.abs(numeratorSqrtCoeff)
-    const sqrtTerm = absSqrtCoeff === 1
+    const absSqrtCoeff = big_abs(numeratorSqrtCoeff)
+    const sqrtTerm = absSqrtCoeff === 1n
       ? sqrtPart
       : math_el('mrow', {}, math_el('mn', {}, absSqrtCoeff.toString()), sqrtPart)
 
     // Build numerator: constant ± sqrt term
     let numerator: Node
-    if (numeratorConstant === 0) {
+    if (numeratorConstant === 0n) {
       // Just the sqrt term (possibly negated)
-      numerator = numeratorSqrtCoeff < 0
+      numerator = numeratorSqrtCoeff < 0n
         ? math_el('mrow', {}, math_el('mo', {}, '-'), sqrtTerm)
         : sqrtTerm
     } else {
       const constPart = math_el('mn', {}, numeratorConstant.toString())
-      const op = math_el('mo', {}, numeratorSqrtCoeff < 0 ? '-' : '+')
+      const op = math_el('mo', {}, numeratorSqrtCoeff < 0n ? '-' : '+')
       numerator = math_el('mrow', {}, constPart, op, sqrtTerm)
     }
 
     // Build the exact form (with or without denominator)
     let exactForm: Node
-    if (denominator === 1) {
+    if (denominator === 1n) {
       exactForm = numerator
     } else {
       exactForm = math_el('mfrac', {}, numerator, math_el('mn', {}, denominator.toString()))
@@ -755,16 +789,16 @@ const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
   }
   const sub = (ma: ModelAssignmentOutput): Node => {
     if (ma.tag === 'literal') {
-      return math_el('mi', {}, ma.value.toString())
+      return math_el('mi', {}, literal_text(ma))
     } else if (ma.tag === 'negative') {
       return math_el('mrow', {}, math_el('mo', {}, '-'), sub(ma.inner))
     } else if (ma.tag === 'rational') {
       return math_el('mfrac', {}, sub(ma.numerator), sub(ma.denominator))
     } else if (ma.tag === 'root-obj') {
       // Legacy case - extract numeric values from ModelAssignmentOutput
-      const extractValue = (m: ModelAssignmentOutput): number => {
-        if (m.tag === 'literal') return m.value
-        if (m.tag === 'negative' && m.inner.tag === 'literal') return -m.inner.value
+      const extractValue = (m: ModelAssignmentOutput): bigint => {
+        if (m.tag === 'literal') return BigInt(literal_text(m))
+        if (m.tag === 'negative' && m.inner.tag === 'literal') return -BigInt(literal_text(m.inner))
         throw new Error('Cannot extract numeric value from complex ModelAssignmentOutput')
       }
       return quad_root_to_display(extractValue(ma.a), extractValue(ma.b), extractValue(ma.c), ma.index)
@@ -772,16 +806,17 @@ const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
       return math_el('mtext', {}, s_to_string(ma.s))
       // return math_el('mtext', {}, 'something!')
     } else if (ma.tag === 'generic-root-obj') {
+      const coefficients = exact_coefficients(ma)
       if (ma.degree === 2) {
         return quad_root_to_display(
-          ma.coefficients[0],
-          ma.coefficients[1],
-          ma.coefficients[2],
+          coefficients[0],
+          coefficients[1],
+          coefficients[2],
           ma.index)
       }
       // return sub({ tag: 'unknown', s: ['root-obj', poly_s(ma.coefficients), ma.index.toString()] })
       // return math_el('mtext', {}, model_assignment_output_to_string(ma))
-      return math_el('mrow', {}, math_el('mtext', {}, `Root #${ma.index} of `), math_el('mpadded', { lspace: '0.2em' }, display_polynomial(ma.coefficients)))
+      return math_el('mrow', {}, math_el('mtext', {}, `Root #${ma.index} of `), math_el('mpadded', { lspace: '0.2em' }, display_polynomial(coefficients)))
     } else {
       return fallthrough('model_assignment_to_display', ma)
     }
@@ -860,6 +895,22 @@ const model_display = (tt: TruthTable, model_assignments: Record<number, ModelAs
   return e
 }
 
+// Values of the user's real variables. These are part of the model but are
+// not rows of the probability table.
+const variables_display = (variable_assignments: Record<string, ModelAssignmentOutput>): HTMLElement => {
+  const body = el('tbody', {})
+  const head = el('thead', {}, el('tr', {}, el('th', { class: 'dv' }, 'Variable'), el('th', {}, 'Value')))
+  for (const name of Object.keys(variable_assignments).sort()) {
+    body.appendChild(el('tr', {},
+      el('td', { class: 'dv' }, math_el('math', {}, math_el('mi', {}, name))),
+      tel(TestId.variable_value(name), 'td', {}, model_assignment_display(variable_assignments[name]))))
+  }
+  return tel(TestId.variable_table, 'table', { style: 'margin-top: 0.4em;' }, head, body)
+}
+
+const has_variables = (variable_assignments: Record<string, ModelAssignmentOutput>): boolean =>
+  Object.keys(variable_assignments).length > 0
+
 // const simple_options_display = <const Options extends string[]>(test_id_prefix: string, options: Options, def: Options[NumericKeys<Options>]): { element: HTMLElement, options: Editable<Options[NumericKeys<Options>]> } => {
 //   const element = tel(TestId.mode_select_id, 'div', {})
 //   const opts = new Editable<Options[NumericKeys<Options>]>(def)
@@ -895,7 +946,8 @@ const model_display = (tt: TruthTable, model_assignments: Record<number, ModelAs
 type ModelFinderState2 =
   | { tag: 'waiting' }
   | { tag: 'looking', truth_table: TruthTable, abort_controller: AbortController }
-  | { tag: 'finished', truth_table: TruthTable, solver_output: PrSATResult }
+  // `timed_out_after_seconds` is set when the solver gave up at the time limit.
+  | { tag: 'finished', truth_table: TruthTable, solver_output: PrSATResult, timed_out_after_seconds?: number }
   // | { tag: 'invalidated', last: { truth_table: TruthTable } }
   | { tag: 'invalidated', last: ModelFinderState2 }
   | { tag: 'exception', message: string }
@@ -997,9 +1049,9 @@ const model_assignment_to_number = (ma: ModelAssignmentOutput): number | undefin
     if (a === undefined || b === undefined || c === undefined) {
       return undefined
     }
-    return simplifyQuadraticRoot(a, b, c, ma.index).decimalValue
+    return quadratic_root_decimal(a, b, c, ma.index)
   } else if (ma.tag === 'generic-root-obj' && ma.degree === 2) {
-    return simplifyQuadraticRoot(ma.coefficients[0], ma.coefficients[1], ma.coefficients[2], ma.index).decimalValue
+    return quadratic_root_decimal(ma.coefficients[0], ma.coefficients[1], ma.coefficients[2], ma.index)
   } else {
     return undefined
   }
@@ -1015,7 +1067,13 @@ const fancy_evaluator_result_to_display = (output: FancyEvaluatorOutput, decimal
     }
     return model_assignment_display(output.result)
   } else if (output.tag === 'bool-result') {
-    return math_el('mtext', {}, output.result ? '⊤' : '⊥')
+    const value = math_el('mtext', {}, output.result ? '⊤' : '⊥')
+    if (output.undefined_terms) {
+      // An undefined term makes its own comparison (and any negation around
+      // it) false. Say so, since the bare truth value can look surprising.
+      return math_el('mrow', {}, value, math_el('mtext', { class: 'undefined-note' }, ` ${Constants.UNDEFINED_TERM_NOTE}`))
+    }
+    return value
   } else if (output.tag === 'undeclared-vars') {
     const fv_str = [...output.variables.real, ...output.variables.sentence].map((v) => {
       if (typeof v === 'string') {
@@ -1098,6 +1156,12 @@ const model_evaluators = (
 
   const refresh = async () => {
     for (const input of eval_block.get_inputs()) {
+      // A pending input has newer text in its textbox than in `text`; its own
+      // debounce will re-evaluate it. Re-setting `text` here would erase what
+      // the user is typing.
+      if (input.get_output().tag === 'pending') {
+        continue
+      }
       await input.text.set(input.text.get())
     }
   }
@@ -1247,7 +1311,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   const regular_toggle = tel(TestId.regular_toggle, 'input', { type: 'checkbox', style: 'margin-left: 0.4em;' }, 'Regular') as HTMLInputElement
   const timeout_ms = new Editable(Constants.DEFAULT_SOLVE_TIMEOUT_MS)
   const timeout_input = timeout(timeout_ms)
-  timeout_ms.watch((ms) => { console.log('timeout set to:', ms) })
   const generate_line = el('div', { style: 'display: flex;' },
     generate_button,
     // el('input', { type: 'button', value: Constants.FIND_MODEL_BUTTON_LABEL, class: 'generate' }) as HTMLButtonElement,
@@ -1264,22 +1327,29 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
     ),
   )
   
-  const set_all_constraints = (all_constraints: Constraint[] | undefined) => {
-    // console.log('on_ready', all_constraints?.map(constraint_to_string))
+  // The single place that decides whether Find Model can be clicked: Z3 must
+  // be loaded, no search may be running, and there must be at least one
+  // constraint with every row parsed.
+  const update_generate_button = (): void => {
+    const constraints = constraint_block.get_output()
+    generate_button.disabled =
+      z3_state2.get().tag !== 'ready' ||
+      state2.get().tag === 'looking' ||
+      constraints === undefined ||
+      constraints.length === 0
+  }
+
+  const set_all_constraints = () => {
     invalidate()
-    if (all_constraints === undefined || all_constraints.length === 0) {
-      generate_button.disabled = true
-    } else {
-      generate_button.disabled = false
-    }
+    update_generate_button()
   }
 
   is_regular.watch(() => {
     invalidate()
   })
 
-  constraint_block.on_ready((all_constraints) => {
-    set_all_constraints(all_constraints)
+  constraint_block.on_ready(() => {
+    set_all_constraints()
   })
   regular_toggle.addEventListener('change', () => {
     is_regular.set(regular_toggle.checked)
@@ -1326,28 +1396,31 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   
   // z3_state.watch((state) => {
   z3_state2.watch((state) => {
-    console.log('z3_state change', z3_state2.get())
     z3_status_container.innerHTML = ''
     if (state.tag === 'loading') {
       z3_status_container.append('Loading Z3...')
-      generate_button.disabled = true
     } else if (state.tag === 'ready') {
       // z3_is_ready(state.ctx)
       if (!already_initialized) {
         already_initialized = true
         z3_is_ready_2(state.solver)
       }
-      set_all_constraints(constraint_block.get_output())
+      // Z3 also becomes ready again after a cancel reloads it. Only the
+      // initial 'waiting' display needs refreshing; a finished result (such
+      // as "Solve was cancelled") must stay as it is.
+      if (state2.get().tag === 'waiting') {
+        invalidate()
+      }
     } else if (state.tag === 'error') {
       z3_status_container.append(state.message)
       z3_status_container.style.color = 'red'
       if (state.message === 'Out of memory') {
         z3_status_container.append('.  Try closing and re-opening the tab or window.')
       }
-      generate_button.disabled = true
     } else {
       fallthrough('model_finder_display.z3_state2.watch', state)
     }
+    update_generate_button()
   }).call()
 
   // const z3_is_ready = (ctx: Context) => {
@@ -1358,7 +1431,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   // }
 
   const cancel = (abort_controller: AbortController) => {
-    console.log('cancelling!')
     state_display.innerHTML = ''
     state_display.append(Constants.CANCELLING)
     abort_controller.abort()
@@ -1446,7 +1518,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   (async () => {
     const old_constraints_text = localStorage.getItem('constraints')
     if (old_constraints_text !== null) {
-      console.log('Setting from old constraints text')
       const lines = old_constraints_text.split('\n')
       await constraint_block.set_fields(lines)
       localStorage.removeItem('constraints')
@@ -1456,7 +1527,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   const cancel_fallback = async (): Promise<undefined> => {
     // No longer reload the page - just let Z3 reinitialize
     // The translated constraints and truth table will remain visible
-    console.log('cancel fallback (no reload)')
   }
 
   const start_search_solver = async (solver: WrappedSolver, constraints: Constraint[], is_regular: boolean): Promise<void> => {
@@ -1464,6 +1534,8 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       const truth_table = new TruthTable(variables_in_constraints(constraints))
       // state.set({ tag: 'looking', truth_table })
       const abort_controller = new AbortController()
+      const used_timeout_ms = timeout_ms.get()
+      const started_at = performance.now()
       state2.set({ tag: 'looking', truth_table, abort_controller })
       model_container.innerHTML = ''
       if (has_probability_table(truth_table)) {
@@ -1473,7 +1545,7 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       // const result = await pr_sat_with_options(ctx, truth_table, constraints, { regular: is_regular, timeout_ms: timeout_ms.get() })
       const result = await pr_sat_wrapped(solver, truth_table, constraints, {
         regular: is_regular,
-        timeout_ms: timeout_ms.get(),
+        timeout_ms: used_timeout_ms,
         abort_signal: abort_controller.signal,
         cancel_fallback,
         onTranslated: (translated) => {
@@ -1484,7 +1556,11 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
           }
         }
       })
-      state2.set({ tag: 'finished', truth_table, solver_output: result })
+      // 'unknown' at (or within a moment of) the limit means Z3's own timeout fired.
+      const timed_out = result.solver_output.status === 'unknown' && performance.now() - started_at >= used_timeout_ms - 250
+      state2.set(timed_out
+        ? { tag: 'finished', truth_table, solver_output: result, timed_out_after_seconds: Math.round(used_timeout_ms / 1000) }
+        : { tag: 'finished', truth_table, solver_output: result })
       // const { status, all_constraints, model } = result
       // if (result.solver_output.status === 'sat') {
       //   state.set({ tag: 'sat', model: result.z3_model, truth_table, assignments: model })
@@ -1601,24 +1677,22 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   const { element: timeout_countdown_element, start: start_countdown, cancel: cancel_countdown } = timeout_element(timeout_seconds)
 
   state2.watch((state, last_state) => {
-    console.log('model_finder state change', state)
-
     // Logic
     if (state.tag === 'finished') {
       if (state.solver_output.solver_output.status === 'sat') {
-        if (has_probability_table(state.truth_table)) {
+        if (has_probability_table(state.truth_table) || has_variables(state.solver_output.solver_output.variable_assignments)) {
           model_assignments2.set({ truth_table: state.truth_table, values: state.solver_output.solver_output.state_assignments })
           // evaluators.multi_input.refresh()
           void evaluators.refresh().catch((error) => console.error('Unable to refresh model evaluators', error))
         } else {
           model_assignments2.set(undefined)
         }
-      // } else if (state.solver_output.solver_output.) {
-        // evaluators.multi_input.refresh()
-        // evaluators.refresh()
-      } else if (state.solver_output.solver_output.status === 'unsat') {
+      } else {
+        // unsat, unknown, cancelled or exception: there is no model.
         model_assignments2.set(undefined)
       }
+    } else if (state.tag === 'exception') {
+      model_assignments2.set(undefined)
     } else if (last_state?.tag !== 'looking' && state.tag === 'looking') {
       start_countdown(timeout_ms.get() / 1000, () => { cancel(state.abort_controller) })
       void evaluators.refresh().catch((error) => console.error('Unable to refresh model evaluators', error))
@@ -1645,32 +1719,42 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       model_part.classList.add('invalidated')
       model_container.innerHTML = ''
       constraints_view.innerHTML = ''
-      generate_button.disabled = false
     } else if (state.tag === 'looking') {
       state_display.innerHTML = ''
       state_display.append(Constants.SEARCH)
       state_display.append(' ')
       state_display.appendChild(timeout_countdown_element)
-      generate_button.disabled = true
       cancel_button.disabled = false
     } else if (state.tag === 'finished') {
-      generate_button.disabled = false
+      // Only a SAT result has a model to evaluate.
+      right_side.innerHTML = ''
       if (state.solver_output.solver_output.status === 'sat') {
         state_display.innerHTML = ''
         state_display.append(Constants.SAT)
         model_container.innerHTML = ''
-        right_side.innerHTML = ''
+        const variable_assignments = state.solver_output.solver_output.variable_assignments
         if (has_probability_table(state.truth_table)) {
           model_container.appendChild(model_display(state.truth_table, state.solver_output.solver_output.state_assignments))
+        }
+        if (has_variables(variable_assignments)) {
+          model_container.appendChild(variables_display(variable_assignments))
+        }
+        if (has_probability_table(state.truth_table) || has_variables(variable_assignments)) {
           right_side.appendChild(evaluators.element)
         }
       } else if (state.solver_output.solver_output.status === 'unsat') {
         state_display.innerHTML = ''
         state_display.append(Constants.UNSAT)
-        right_side.innerHTML = ''
       } else if (state.solver_output.solver_output.status === 'unknown') {
         state_display.innerHTML = ''
-        state_display.append(Constants.UNKNOWN)
+        const reason = state.solver_output.solver_output.reason
+        if (state.timed_out_after_seconds !== undefined) {
+          state_display.append(Constants.unknown_after_timeout(state.timed_out_after_seconds))
+        } else if (reason !== undefined && reason !== '' && reason !== 'unknown') {
+          state_display.append(`${Constants.UNKNOWN} (Z3 reports: ${reason})`)
+        } else {
+          state_display.append(Constants.UNKNOWN)
+        }
       } else if (state.solver_output.solver_output.status === 'cancelled') {
         state_display.innerHTML = ''
         state_display.append(Constants.CANCELLED)
@@ -1689,10 +1773,17 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       state_display.appendChild(el('span', { style: 'color: red;' },
         tel(TestId.exception_id, 'span', {}, 'Exception! '),
         state.message))
-      generate_button.disabled = false
+      // A failed solve has no model. Remove whatever an earlier solve left on
+      // screen so it cannot be mistaken for the current result.
+      model_container.innerHTML = ''
+      right_side.innerHTML = ''
+      if (last_state?.tag !== 'looking') {
+        constraints_view.innerHTML = ''
+      }
     } else {
       fallthrough('model_finder_display.state.watch', state)
     }
+    update_generate_button()
   })
 
   return { element, state: state2, start_search_solver, invalidate }

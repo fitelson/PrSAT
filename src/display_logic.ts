@@ -53,6 +53,10 @@ export class SingleInputLogic<ParseOutput extends {}, Associate = undefined> {
     return assert_exists(this.parent_block, 'Can\'t remove if we don\'t have a parent!').remove_input(this)
   }
 
+  previous(): SingleInputLogic<ParseOutput, Associate> | undefined {
+    return this.parent_block.previous_input(this)
+  }
+
   then_insert(): SingleInputLogic<ParseOutput, Associate> {
     const next = assert_exists(this.parent_block, 'Can\'t remove if we don\'t have a parent!').insert_input_after(this)
     return next
@@ -232,6 +236,10 @@ export class InputBlockLogic<ParseOutput extends {}, Associate = undefined> {
     }
     this.inputs.insert_after(lead_input, new_input)
     return new_input
+  }
+
+  previous_input(input: SingleInputLogic<ParseOutput, Associate>): SingleInputLogic<ParseOutput, Associate> | undefined {
+    return this.inputs.get_previous(input)
   }
 
   // Returns the 'replacement' in case we want to focus it.

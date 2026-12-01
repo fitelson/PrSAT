@@ -39,6 +39,7 @@ describe('compound metalinguistic constraints', () => {
       solved.tt,
       { tag: 'constraint', constraint },
     )
-    expect(evaluated).toEqual({ tag: 'bool-result', result: true })
+    // The right disjunct has an undefined term, which the evaluator flags.
+    expect(evaluated).toEqual({ tag: 'bool-result', result: true, undefined_terms: true })
   })
 })

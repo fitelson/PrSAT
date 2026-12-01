@@ -404,7 +404,26 @@
             </p>
             <p>
                 <strong>Arithmetic operators:</strong> <code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>^</code>
-                (exponents must be integer literals with absolute value at most 1024; negative powers require a nonzero base)
+                (exponents must be integer literals with absolute value at most 1024; write a negative exponent in
+                parentheses, as in <code>x^(-2)</code>; negative powers require a nonzero base)
+            </p>
+            <p>
+                <strong>Real variables:</strong> a lower-case word such as <code>x</code> stands for an unknown real
+                number, as in <code>Pr(A) = x &amp; x &gt; 1/2</code>. When a model is found, the value of each
+                variable is shown with it. Upper-case letters are sentence letters and may appear only inside
+                <code>Pr(...)</code>.
+            </p>
+            <p>
+                <strong>Negation outside <code>Pr(...)</code>:</strong> use <code>~</code> or <code>!</code>. The
+                symbol <code>-</code> negates a constraint only when the constraint is in parentheses, as in
+                <code>-(Pr(A) = 1)</code>; <code>-Pr(A) = 1</code> is the arithmetic claim that minus Pr(A) equals 1.
+            </p>
+            <p>
+                <strong>Undefined terms:</strong> <code>Pr(X | Y)</code> is undefined when <code>Pr(Y) = 0</code>,
+                and so is any division by zero. A comparison containing an undefined term is false, and so is the
+                negation of a constraint containing one. For example, in a model where <code>Pr(B) = 0</code>,
+                both <code>Pr(A | B) = 0</code> and <code>~(Pr(A | B) = 0)</code> are false. The model evaluator
+                marks such results.
             </p>
             <p>
                 <strong>Logical precedence:</strong> negation, conjunction, disjunction, conditional, then biconditional.
@@ -447,7 +466,7 @@
             <h3>Options</h3>
             <ul>
                 <li><strong>Regular:</strong> Check this to search for a regular (i.e., strictly positive) probability model</li>
-                <li><strong>Timeout:</strong> Set a maximum time limit for the solver in seconds</li>
+                <li><strong>Timeout:</strong> Set a maximum time limit for the solver in seconds. If the limit is reached, PrSAT reports that it was unable to determine satisfiability within that time</li>
             </ul>
         </section>
         

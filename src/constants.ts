@@ -17,7 +17,7 @@ To insert a [Constraint], type in one of:
 - '[RealExpr] > [RealExpr]' for greater than,
 - '[RealExpr] ≤ [RealExpr]' or '[RealExpr] <= [RealExpr]' for less than or equal to,
 - '[RealExpr] ≥ [RealExpr]' or '[RealExpr] >= [RealExpr]' for greater than or equal to,
-- '~[Constraint]', '![Constraint]', or '-[Constraint]' for negation,
+- '~[Constraint]' or '![Constraint]' for negation ('-' also negates, but only a parenthesized constraint, as in '-(Pr(A) = 1)'; '-Pr(A) = 1' is arithmetic),
 - '[Constraint] ∨ [Constraint]', '[Constraint] \\/ [Constraint]', or '[Constraint] v [Constraint]' for disjunction,
 - '[Constraint] & [Constraint]' or '[Constraint] /\\ [Constraint]' for conjunction,
 - '[Constraint] → [Constraint]', '[Constraint] -> [Constraint]', or '[Constraint] > [Constraint]' for conditional,
@@ -25,6 +25,7 @@ To insert a [Constraint], type in one of:
 
 To insert a [RealExpr], type in one of:
 - Any number (integer or decimal),
+- A lower-case word such as 'x' for a real variable (its value is shown with the model),
 - 'Pr([Sentence])' for probability,
 - 'Pr([Sentence] | [Sentence])' for conditional probability,
 - '-[RealExpr]' for negatives,
@@ -32,7 +33,7 @@ To insert a [RealExpr], type in one of:
 - '[RealExpr] - [RealExpr]' for subtraction,
 - '[RealExpr] * [RealExpr]' for multiplication,
 - '[RealExpr] / [RealExpr]' for division,
-- '[RealExpr]^[IntegerLiteral]' for exponentiation (absolute exponent at most 1024; a negative exponent requires a nonzero base).
+- '[RealExpr]^[IntegerLiteral]' for exponentiation (absolute exponent at most 1024; write a negative exponent in parentheses, as in 'x^(-2)', and it requires a nonzero base).
 
 To insert a [Sentence], type in one of:
 - '⊤' or 'true' for truth (hint: the ⊤ is read as 'top', not 'tee'),
@@ -45,6 +46,8 @@ To insert a [Sentence], type in one of:
 - '[Sentence] ↔ [Sentence]', '[Sentence] <-> [Sentence]', or '[Sentence] <> [Sentence]' for biconditional.
 
 Logical precedence (tightest to loosest) is negation, conjunction, disjunction, conditional, then biconditional. Parentheses override precedence.
+
+Undefined terms: 'Pr(X | Y)' is undefined when Pr(Y) = 0, and so is any division by zero. A comparison containing an undefined term is false, and so is the negation of a constraint containing one.
 `.trim()
 export const CONSTRAINT_OR_REAL_EXPR_INPUT_INSTRUCTIONS = `
 You can either insert a Constraint or a Real Expression.
@@ -55,11 +58,14 @@ ${CONSTRAINT_INPUT_INSTRUCTIONS}
 export const SAT = 'Constraints are SATisfiable!'
 export const UNSAT = 'Constraints are UNSATisfiable!'
 export const UNKNOWN = 'Unable to determine if constraints are satisfiable'
+export const unknown_after_timeout = (seconds: number): string =>
+  `${UNKNOWN}: the solver reached the ${seconds}-second time limit. Raise the Timeout to let it search longer.`
 export const CANCELLED = 'Solve was cancelled'
 export const SEARCH = 'Searching for model satisfying constraints...'
 export const CANCELLING = 'Cancelling...'
 
 export const DIV0 = 'Division by zero!'
+export const UNDEFINED_TERM_NOTE = '(a term is undefined in this model: zero denominator)'
 export const NO_MODEL = 'No model to evaluate!'
 
 export const CANCEL_OVERRIDE_TIMEOUT_MS = 5 * 1000

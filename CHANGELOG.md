@@ -16,6 +16,40 @@
   8 family contracts pass; a built-package browser probe passes; npm audit
   reports zero vulnerabilities.
 
+### Fixed: December 2026 code review
+
+Solver and Z3 lifetime
+- One Z3 context is now shared by every solve. A context per solve was never freed and exhausted Z3's 2 GB heap after about 186 solves in one page session.
+- A cancel now loads exactly one fresh Z3 instance and stops the old instance's worker threads, so cancelled solves no longer leak a whole Z3 instance. If Z3 itself aborts (out of memory), a fresh instance is loaded automatically.
+- Constraint-level biconditionals are guarded without copying both sides; long `<->` chains no longer double the solver input per link. Nested powers are rejected once they would expand past 65,536 terms.
+- Reaching the time limit is reported as such, with the limit, in place of the bare "Unable to determine" message.
+
+Language
+- Real variables must be lower-case words. An upper-case letter outside `Pr(...)` (as in `Pr(A) > B`) is now a syntax error; it used to be read silently as a free real variable.
+- Variable names can no longer collide with SMT-LIB builtins (`and`, `or`, `true`); they are prefixed with `v_` in the solver input.
+- Exponents that are not integer literals (`x^2^3`, `x^(1/2)`) are rejected when typed, not at solve time.
+- Extremely long or deeply nested lines are a syntax error; they used to overflow the stack and show the "Unexpected Exception" banner.
+
+Model display and evaluation
+- Values of real variables are shown with the model, including for constraints with no sentence letters, and the evaluator is available for those models.
+- Displayed values are exact. Large integers and rationals keep all their digits, and quadratic irrationals are simplified in exact integer arithmetic; both used to pass through floating point.
+- Evaluating a variable Z3 left unassigned (for example after `0*x = 0`) no longer throws.
+- The evaluator marks a constraint result that depends on an undefined term (a zero denominator).
+
+Interface
+- Find Model is enabled only when Z3 is loaded, no search is running, and every row parses. Ticking Regular with an empty or invalid input no longer enables it.
+- A failed solve clears the previous model; it no longer stays on screen under the error.
+- A finished result (such as "Solve was cancelled") is no longer replaced when Z3 finishes reloading.
+- Backspace at the start of the first row no longer appends its text to the second row.
+- Load From File clears the batch buffer, so a later Parse click cannot overwrite edits with the file's contents.
+- Text being typed into an Evaluate box is no longer erased when a solve finishes, and a row's preview dims while typing instead of vanishing.
+- Debug logging of every model and state change was removed.
+
+Documentation and tests
+- The help text and project webpage now document real variables, undefined terms, negative exponents, and the `-` negation caveat.
+- Added `src/wrapped_solver.spec.ts` for the solve path the app uses, plus eight Chromium regressions. Two timing-sensitive assertions were made robust.
+- Checks: build, lint, 620 unit tests, 27 Chromium tests and 8 family contracts pass. An independent exact cross-check of 2,500 random problems found no disagreement before or after these changes.
+
 ## 2026-10-13
 
 - Updated Vitest to 5.0.4 and typescript-eslint to 8.71.2, with compatible

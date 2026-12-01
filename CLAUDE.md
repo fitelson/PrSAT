@@ -89,6 +89,7 @@ Symbols are defined identically in `src/pr_sat.ts` (`possible_constraint_connect
 
 ## Recent Work (2026)
 
+- **2026-12-01:** Fixed the December 2026 code-review set: one shared Z3 context (a context per solve exhausted Z3's memory after about 186 solves); single Z3 reload per cancel with the old instance's threads stopped; lower-case-only real variables with `v_` SMT-LIB names and their values shown with the model; exact display of large values and quadratic irrationals; undefined-term marking in the evaluator; centralized Find Model enabling; stale-model, Backspace, file-load and typing-loss fixes; timeout message; parse-time exponent checks. The shipped solve path is `pr_sat_wrapped` / `WrappedSolver` (`src/wrapped_solver.spec.ts`). See CHANGELOG.md.
 - **2026-08-31:** Added `(*a.k.a.*, The Probability Table Generator)` beneath the PrSAT 3.0 project-page subtitle and deployed the updated webpage to fitelson.org.
 - **2026-06-12:** Added Decimals/Fractions toggle button to the Evaluate model toolbar (4-decimal approximations of evaluation results; ported from the 3.1 experimental fork).
 

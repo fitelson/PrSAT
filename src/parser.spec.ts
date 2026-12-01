@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { sentence_builder, real_expr_builder, constraint_builder, sentence_to_random_string, real_expr_to_string, constraint_to_random_string } from './pr_sat'
-import { assert_parse_constraint, assert_parse_real_expr, assert_parse_sentence } from './parser'
+import { assert_parse_constraint, assert_parse_real_expr, assert_parse_sentence, parse_constraint, parse_constraint_or_real_expr, parse_real_expr } from './parser'
 import { Random } from './random'
 import { PrSat, PrSatFuncs } from './types'
 import { FuzzerOptions } from './tag_map'
@@ -17,7 +17,8 @@ const [A, B, C] = [letter('A'), letter('B'), letter('C')]
 const [D, E, F] = [letter('D'), letter('E'), letter('F')]
 
 const shared_random = new Random()
-const fuzz_options: FuzzerOptions<any, any> = { target_depth: 6, exclude: { RealExpr: ['state_variable_sum'] } }
+// Powers are excluded: the fuzzer generates arbitrary exponents, and only integer literal exponents parse.
+const fuzz_options: FuzzerOptions<any, any> = { target_depth: 6, exclude: { RealExpr: ['state_variable_sum', 'power'] } }
 const fuzzers = PrSatFuncs.first_order().fuzzers(shared_random)
 
 describe('parse', () => {
@@ -77,13 +78,12 @@ describe('parse', () => {
     test_left_assoc('*', multiply)
     test_left_assoc('/', divide)
     test_parse('40^30', power(lit(40), lit(30)))
-    test_parse('40^(30 + 10)', power(lit(40), plus(lit(30), lit(10))))
     test_parse('40       ^               30', power(lit(40), lit(30)))
     test_parse('-40 ^ 30', neg(power(lit(40), lit(30))))
     test_parse('1 * 2 / 3 * 4', multiply(divide(multiply(lit(1), lit(2)), lit(3)), lit(4)))
     test_parse('2^(-3)', power(lit(2), neg(lit(3))))
-    test_parse('68479.42137390701 / -GSF', divide(lit(68479.42137390701), neg(vbl('GSF'))))
-    test_parse('(OSB - -62076.49847564241) * 18062.68360562343', multiply(minus(vbl('OSB'), neg(lit(62076.49847564241))), lit(18062.68360562343)))
+    test_parse('68479.42137390701 / -gsf', divide(lit(68479.42137390701), neg(vbl('gsf'))))
+    test_parse('(osb - -62076.49847564241) * 18062.68360562343', multiply(minus(vbl('osb'), neg(lit(62076.49847564241))), lit(18062.68360562343)))
     test_parse('-21.592482924461365^2', neg(power(lit(21.592482924461365), lit(2))))
     test_parse('Pr(A)', pr(A))
     test_parse('Pr(A & B & C)', pr(and(A, and(B, C))))
@@ -100,6 +100,32 @@ describe('parse', () => {
     test_parse('p(C)^2 / P(B)^3', divide(power(pr(C), lit(2)), power(pr(B), lit(3))))
     test_parse('p(A | B)', cpr(A, B))
     test_parse('p(A & B | B → C)', cpr(and(A, B), imp(B, C)))
+    test_parse('x^(-2)', power(vbl('x'), neg(lit(2))))
+    test.each(['40^(30 + 10)', 'x^2^3', 'x^(1/2)', '2^x', 'x^-2'])('rejects the non-literal exponent in %s', (input) => {
+      expect(parse_real_expr(input)[0]).toBe(false)
+    })
+    test.each(['B', 'Pr(A) + B', 'Xy', 'xY'])('rejects the upper-case variable in %s', (input) => {
+      expect(parse_real_expr(input)[0]).toBe(false)
+    })
+  })
+  describe('robustness', () => {
+    test('an upper-case letter outside Pr(...) is a syntax error, not a variable', () => {
+      expect(parse_constraint('Pr(A) > B')[0]).toBe(false)
+      expect(parse_constraint('A = 1/2')[0]).toBe(false)
+      expect(parse_constraint('Pr(A) > x')[0]).toBe(true)
+    })
+    test('very long or deeply nested input is a parse error, not a crash', () => {
+      const long = Array.from({ length: 20000 }, () => 'Pr(A) = 1').join(' & ')
+      const deep = `${'('.repeat(20000)}Pr(A) = 1${')'.repeat(20000)}`
+      for (const input of [long, deep]) {
+        const constraint = parse_constraint(input)
+        const either = parse_constraint_or_real_expr(input)
+        // Either it parses or it reports an error; it must not throw.
+        if (!constraint[0]) expect(typeof constraint[1]).toBe('string')
+        if (!either[0]) expect(typeof either[1]).toBe('string')
+      }
+      expect(parse_constraint(deep)).toEqual([false, 'Input is too long or too deeply nested to parse.'])
+    })
   })
   describe('Constraint', () => {
     const parse = assert_parse_constraint

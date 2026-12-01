@@ -55,21 +55,34 @@ export const split_input = <ParseOutput extends {}>(
     output_container,
     info_container)
 
+  // Backspace at the start of a row joins it onto the end of the row above.
   const remove = async (): Promise<boolean> => {
     const start_pos = textbox.selectionStart
     const end_pos = textbox.selectionEnd
     if (start_pos === 0 && end_pos === 0) {
-      // using textbox.value and not logic.text.get() because the latter might be out of date.
-      const replacement = logic.remove()
-      if (replacement !== undefined) {
-        const old_replacement_line_length = replacement.text.get().length
-        await replacement.text.set(`${replacement.text.get()}${textbox.value}`)
-        replacement.set_focused()
-        replacement.associate.set_cursor(old_replacement_line_length)
+      const previous = logic.previous()
+      if (previous === undefined) {
+        // First row: there is no row above to join. Only an empty first row
+        // is removed; a row with text must not be appended to the row below.
+        if (textbox.value !== '') {
+          return false
+        }
+        const next = logic.remove()
+        if (next === undefined) {
+          return false
+        }
+        next.set_focused()
+        next.associate.set_cursor(0)
         return true
-      } else {
-        return false
       }
+      // using textbox.value and not logic.text.get() because the latter might be out of date.
+      const text_to_join = textbox.value
+      logic.remove()
+      const old_previous_line_length = previous.text.get().length
+      await previous.text.set(`${previous.text.get()}${text_to_join}`)
+      previous.set_focused()
+      previous.associate.set_cursor(old_previous_line_length)
+      return true
     } else {
       return false
     }
@@ -138,6 +151,12 @@ export const split_input = <ParseOutput extends {}>(
   }
 
   logic.on_state_change(async (state) => {
+    if (state.tag === 'pending') {
+      // Keep the previous output on screen (dimmed by the 'updating' class)
+      // while the debounced parse is pending. The parent block has already
+      // been invalidated.
+      return
+    }
     const state_at_start = logic.get_output()
     output_container.innerHTML = ''
     output_container.style.display = 'none'
@@ -163,9 +182,6 @@ export const split_input = <ParseOutput extends {}>(
     } else if (state.tag === 'nothing') {
       info_button.value = INFO_MESSAGE_EMPTY
       info_button.classList.remove('error')
-    } else if (state.tag === 'pending') {
-      // Keep the previous informational state while the debounced parse is
-      // pending. The parent block has already been invalidated.
     } else {
       fallthrough('split_input.logic.on_state_change', state)
     }
@@ -294,7 +310,6 @@ const batch_input_block = <ParseOutput extends {}>(
   const parse_button = button('⇩ Parse', { style: 'margin-right: 0.4em;' }, test_ids.batch.parse)
 
   parse_button.onclick = async () => {
-    console.log('parsed stuff yeah!', batch_logic.text.get())
     await batch_logic.send()
     batch_logic.text.set('')
     textbox.value = ''
@@ -406,6 +421,9 @@ export const generic_input_block = <ParseOutput extends {}>(
     const f = assert_exists(files[0], 'files[0] is null!')
     batch_logic.text.set(await f.text())
     await batch_logic.send()
+    // The file's text now lives in the rows. Clear the batch buffer and box
+    // so a later Parse click cannot re-send the file over the user's edits.
+    await batch_block.set_fields([''])
     file_loader.value = ''
   }
 
