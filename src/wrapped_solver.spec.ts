@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import { assert_parse_constraint, parse_constraint_or_real_expr } from './parser'
-import { TruthTable, variables_in_constraints } from './pr_sat'
+import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, translate, TruthTable, variables_in_constraints } from './pr_sat'
+import { s_to_string } from './s'
 import { init_z3, model_assignment_output_to_string, pr_sat_wrapped, WrappedSolver } from './z3_integration'
 import { ConstraintOrRealExpr } from './types'
 import { assert_result, sleep } from './utils'
@@ -16,6 +17,32 @@ const solve = async (solver: WrappedSolver, inputs: string[], timeout_ms: number
 }
 
 const parse = (input: string): ConstraintOrRealExpr => assert_result(parse_constraint_or_real_expr(input))
+
+const HARD = [
+  'Pr(A)^5 + Pr(B)^5 + Pr(C)^5 = 1/3',
+  'Pr(A & B)^3 = Pr(C | A)^2 * Pr(B)',
+  'Pr(A & C) * Pr(B & C) * Pr(A & B) = 1/1000',
+  'Pr(A | B & C) > Pr(A)^2 + 1/5',
+  'Pr(D | A) = Pr(D | ~A)^3 + 1/4',
+]
+
+const FOUR_WAY_INDEPENDENCE = [
+  'Pr(X & Y) = Pr(X) * Pr(Y)', 'Pr(X & Z) = Pr(X) * Pr(Z)', 'Pr(Y & Z) = Pr(Y) * Pr(Z)',
+  'Pr(X & U) = Pr(X) * Pr(U)', 'Pr(Y & U) = Pr(Y) * Pr(U)', 'Pr(Z & U) = Pr(Z) * Pr(U)',
+  'Pr(X & Y & Z) = Pr(X) * Pr(Y) * Pr(Z)', 'Pr(X & Y & U) = Pr(X) * Pr(Y) * Pr(U)',
+  'Pr(X & Z & U) = Pr(X) * Pr(Z) * Pr(U)', 'Pr(Y & Z & U) = Pr(Y) * Pr(Z) * Pr(U)',
+  'Pr(X & Y & Z & U) ≠ Pr(X) * Pr(Y) * Pr(Z) * Pr(U)',
+]
+
+/** Every original constraint is true in the returned model. */
+const holds_in_model = async (tt: TruthTable, inputs: string[], output: Awaited<ReturnType<typeof solve>>['output']): Promise<boolean> => {
+  if (output.status !== 'sat') return false
+  for (const input of inputs) {
+    const value = await output.evaluate(tt, { tag: 'constraint', constraint: assert_parse_constraint(input) })
+    if (value.tag !== 'bool-result' || !value.result) return false
+  }
+  return [...tt.state_indices()].every(i => output.state_assignments[i] !== undefined)
+}
 
 describe('pr_sat_wrapped', () => {
   test('repeated solves share one Z3 context and do not exhaust memory', async () => {
@@ -91,13 +118,8 @@ describe('pr_sat_wrapped', () => {
     const z3 = await init_z3()
     const solver = new WrappedSolver(z3, async () => z3)
     const start = performance.now()
-    const { output } = await solve(solver, [
-      'Pr(X & Y) = Pr(X) * Pr(Y)', 'Pr(X & Z) = Pr(X) * Pr(Z)', 'Pr(Y & Z) = Pr(Y) * Pr(Z)',
-      'Pr(X & U) = Pr(X) * Pr(U)', 'Pr(Y & U) = Pr(Y) * Pr(U)', 'Pr(Z & U) = Pr(Z) * Pr(U)',
-      'Pr(X & Y & Z) = Pr(X) * Pr(Y) * Pr(Z)', 'Pr(X & Y & U) = Pr(X) * Pr(Y) * Pr(U)',
-      'Pr(X & Z & U) = Pr(X) * Pr(Z) * Pr(U)', 'Pr(Y & Z & U) = Pr(Y) * Pr(Z) * Pr(U)',
-      'Pr(X & Y & Z & U) ≠ Pr(X) * Pr(Y) * Pr(Z) * Pr(U)',
-    ], 1000)
+    // No solver input or strategy answers this problem quickly.
+    const { output } = await solve(solver, HARD, 1000)
     expect(output.status).toBe('unknown')
     expect(performance.now() - start).toBeGreaterThanOrEqual(900)
 
@@ -107,6 +129,55 @@ describe('pr_sat_wrapped', () => {
       expect((await solve(solver, ['Pr(A) > 1'])).output.status).toBe('unsat')
     }
   }, 120_000)
+})
+
+describe('solver portfolio', () => {
+  test.each([false, true])('four propositions that are 3-wise but not 4-wise independent are found quickly (regular %s)', async (regular) => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const constraints = FOUR_WAY_INDEPENDENCE.map((input) => assert_parse_constraint(input))
+    const tt = new TruthTable(variables_in_constraints(constraints))
+    const start = performance.now()
+    const result = await pr_sat_wrapped(solver, tt, constraints, { regular, timeout_ms: 60_000 })
+    // The usual input alone does not answer this within three minutes.
+    expect(performance.now() - start).toBeLessThan(10_000)
+    expect(await holds_in_model(tt, FOUR_WAY_INDEPENDENCE, result.solver_output)).toBe(true)
+  })
+
+  test.each([
+    { inputs: ['Pr(A & B) = Pr(A) * Pr(B)', 'Pr(A & C) = Pr(A) * Pr(C)', 'Pr(B & C) = Pr(B) * Pr(C)', 'Pr(A & B & C) ≠ Pr(A) * Pr(B) * Pr(C)'], status: 'sat' },
+    { inputs: ['Pr(X | Y & Z) > Pr(X | Z)', 'Pr(X | Y & ~Z) > Pr(X | ~Z)', 'Pr(X | Y) < Pr(X)'], status: 'sat' },
+    { inputs: ['Pr(X | Y & Z) > Pr(X)', 'Pr(X | Y & ~Z) > Pr(X)', 'Pr(X | Y) < Pr(X)'], status: 'unsat' },
+    { inputs: ['Pr(H | E) ≠ Pr(E | H) * Pr(H) / (Pr(E | H) * Pr(H) + Pr(E | ~H) * Pr(~H))'], status: 'unsat' },
+    { inputs: ['Pr(X > Y) < Pr(Y | X)'], status: 'unsat' },
+    { inputs: ['Pr(A) = 1/2', 'x^2 = 2 & x > 0'], status: 'sat' },
+    { inputs: ['Pr(A) > 1'], status: 'unsat' },
+  ])('answers $inputs.0 ($status) exactly as the usual input does', async ({ inputs, status }) => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const { tt, output } = await solve(solver, inputs)
+    expect(output.status).toBe(status)
+    if (status === 'sat') expect(await holds_in_model(tt, inputs, output)).toBe(true)
+    // The usual input on its own, with no other attempt first.
+    const constraints = inputs.map((input) => assert_parse_constraint(input))
+    const eliminate = tt.n_states() - 1
+    const [, eliminated] = eliminate_state_variable_index(tt.n_states(), eliminate, enrich_constraints(tt, eliminate, false, translate(tt, constraints)))
+    const usual = constraints_to_smtlib_lines(tt, eliminate, eliminated).map((line) => s_to_string(line, false)).join('\n')
+    expect((await solver.solve(usual, 20_000)).status).toBe(status)
+  })
+
+  test('a cancelled portfolio returns cancelled and leaves the solver usable', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const controller = new AbortController()
+    const constraints = HARD.map((input) => assert_parse_constraint(input))
+    const tt = new TruthTable(variables_in_constraints(constraints))
+    const pending = pr_sat_wrapped(solver, tt, constraints, { timeout_ms: 60_000, abort_signal: controller.signal })
+    await sleep(1500)
+    controller.abort()
+    expect((await pending).solver_output.status).toBe('cancelled')
+    expect((await solve(solver, ['Pr(A) = 1/2', 'Pr(B | A) = 1/3'])).output.status).toBe('sat')
+  }, 60_000)
 })
 
 describe('WrappedSolver cancellation', () => {

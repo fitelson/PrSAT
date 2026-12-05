@@ -275,30 +275,20 @@ const cancel_solve = async (page: Page, timeout_ms?: number): Promise<void> => {
 }
 
   // This problem was picked because it should take a while to solve.
+// The solver tries several inputs and strategies (see src/solver_inputs.ts).
+// None of them answers this problem quickly, so it keeps a solve running.
 const LONGISH_SOLVE: string[] = [
-  'Pr(B | A) > Pr(B)',
-  'Pr(C | A) > Pr(C)',
-  'Pr(C | A) - Pr(C) = Pr(C | A & B) - Pr(C | B)',
-  'Pr(B \\/ C | A) <= Pr(B \\/ C)',
+  'Pr(A)^5 + Pr(B)^5 + Pr(C)^5 = 1/3',
+  'Pr(A & B)^3 = Pr(C | A)^2 * Pr(B)',
+  'Pr(A & C) * Pr(B & C) * Pr(A & B) = 1/1000',
+  'Pr(A | B & C) > Pr(A)^2 + 1/5',
+  'Pr(D | A) = Pr(D | ~A)^3 + 1/4',
 ]
-const MEDIUM_SOLVE: string[] = [
-  'Pr(A & B) = Pr(A) * Pr(B)',
-  'Pr(A & C) = Pr(A) * Pr(C)',
-  'Pr(B & C) = Pr(B) * Pr(C)',
-  'Pr(A & B & C) ≠ Pr(A) * Pr(B) * Pr(C)',
-]
-const SUPER_LONG_SOLVE: string[] = [
-  'Pr(X & Y) = Pr(X) * Pr(Y)',
-  'Pr(X & Z) = Pr(X) * Pr(Z)',
-  'Pr(Y & Z) = Pr(Y) * Pr(Z)',
-  'Pr(X & U) = Pr(X) * Pr(U)',
-  'Pr(Y & U) = Pr(Y) * Pr(U)',
-  'Pr(Z & U) = Pr(Z) * Pr(U)',
-  'Pr(X & Y & Z) = Pr(X) * Pr(Y) * Pr(Z)',
-  'Pr(X & Y & U) = Pr(X) * Pr(Y) * Pr(U)',
-  'Pr(X & Z & U) = Pr(X) * Pr(Z) * Pr(U)',
-  'Pr(Y & Z & U) = Pr(Y) * Pr(Z) * Pr(U)',
-  'Pr(X & Y & Z & U) ≠ Pr(X) * Pr(Y) * Pr(Z) * Pr(U)',
+const SUPER_LONG_SOLVE: string[] = LONGISH_SOLVE
+// A satisfiable problem that takes the solver a second or two.
+const SECONDS_SAT_SOLVE: string[] = [
+  'Pr(H1 & E1) * Pr(E2) - Pr(H1) * Pr(E1) * Pr(E2) > Pr(H2 & E2) * Pr(E1) - Pr(H2) * Pr(E1) * Pr(E2)',
+  'Pr(E1 & H1) * Pr(E2 & ~H2) * Pr(H2) * Pr(~H1) < Pr(E2 & H2) * Pr(E1 & ~H1) * Pr(H1) * Pr(~H2)',
 ]
 const SHORT_WAIT_MS = 50
 
@@ -500,7 +490,7 @@ test('eval during 2nd solve says no model then updates correctly with model', { 
   await set_block_input(page, constraint_test_ids, constraint_input_array)
   await find_model(page, 'sat')
 
-  const constraint_input_array2 = MEDIUM_SOLVE
+  const constraint_input_array2 = SECONDS_SAT_SOLVE
   await set_block_input(page, constraint_test_ids, constraint_input_array2)
   const second_solve = find_model(page, 'sat', solve_timeout_s * 1000)
   // await find_model(page, 'sat', solve_timeout_s * 1000)

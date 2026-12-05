@@ -1,7 +1,8 @@
-import { Arith, Bool, Context, Expr, init, Model, Z3HighLevel, Z3LowLevel } from "z3-solver"
+import { Arith, Bool, Context, Expr, init, Model, Tactic, Z3HighLevel, Z3LowLevel } from "z3-solver"
 import { match_s, S, spv, clause, s_to_string, default_clause } from "./s"
 import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, constraint_to_smtlib, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, translate_constraint_or_real_expr, eliminate_state_variable_index_in_constraint_or_real_expr, guard_div0_conditions_in_constraint, checked_integer_exponent, real_variable_id } from "./pr_sat"
 import { ConstraintOrRealExpr, PrSat } from "./types"
+import { PORTFOLIO, solver_input, type SolverStrategy } from './solver_inputs'
 import { as_array, assert, assert_exists, assert_result, fallthrough, Res, sleep } from "./utils"
 
 type RealExpr = PrSat['RealExpr']
@@ -766,6 +767,14 @@ export type WrappedSolverResult =
   | { status: 'exception', message: string }
   | { status: 'cancelled' }
 
+/** The largest part of the time limit that the short attempts may use together. */
+export const PORTFOLIO_SHARE = 0.15
+// How long past its own limit a short attempt may run before it is interrupted.
+const BACKSTOP_MS = 200
+
+/** One short try with an alternative input, before the usual one. */
+export type SolverAttempt = { smtlib: string, strategy: SolverStrategy, ms: number }
+
 type SolverOptions2 = {
   regular: boolean
   timeout_ms: number
@@ -791,6 +800,28 @@ export type PrSATResult = {
   solver_output: WrappedSolverResult
 }
 
+/** The short attempts made before the usual input; see PORTFOLIO in solver_inputs.ts. */
+export const portfolio_attempts = (tt: TruthTable, constraints: Constraint[], regular: boolean, states_input: string): SolverAttempt[] => {
+  const inputs = new Map<string, string | undefined>([['states', states_input]])
+  const input = (kind: 'states' | 'terms' | 'terms_cleared'): string | undefined => {
+    if (!inputs.has(kind)) {
+      try {
+        inputs.set(kind, solver_input(tt, constraints, regular, kind as 'terms' | 'terms_cleared'))
+      } catch (error) {
+        console.error(`Unable to build the ${kind} solver input`, error)
+        inputs.set(kind, undefined)
+      }
+    }
+    return inputs.get(kind)
+  }
+  const attempts: SolverAttempt[] = []
+  for (const step of PORTFOLIO) {
+    const smtlib = input(step.input)
+    if (smtlib !== undefined) attempts.push({ smtlib, strategy: step.strategy, ms: step.ms })
+  }
+  return attempts
+}
+
 export const pr_sat_wrapped = async (
   solver: WrappedSolver,
   tt: TruthTable,
@@ -807,8 +838,7 @@ export const pr_sat_wrapped = async (
 
   const smtlib_lines = constraints_to_smtlib_lines(tt, index_to_eliminate, elim_constraints)
   const smtlib_string = smtlib_lines.map((s) => s_to_string(s, false)).join('\n')
-  // const result = await solver.solve(smtlib_lines, abort_signal, cancel_fallback)
-  const result = await solver.solve(smtlib_string, timeout_ms, abort_signal, cancel_fallback)
+  const result = await solver.solve(smtlib_string, timeout_ms, abort_signal, cancel_fallback, portfolio_attempts(tt, constraints, regular, smtlib_string))
   const output_constraints = {
     original: constraints,
     translated,
@@ -934,8 +964,26 @@ export class WrappedSolver {
   private get_context(z3_interface: Z3Interface): Context<'main'> {
     if (this.context === undefined) {
       this.context = z3_interface.Context('main')
+      this.tactics = new Map()
     }
     return this.context
+  }
+
+  // One tactic object of each kind per context, reused by every solve.
+  private tactics = new Map<string, Tactic<'main'>>()
+
+  private make_solver(ctx: Context<'main'>, strategy: SolverStrategy) {
+    if (strategy.tactic === 'default') return new ctx.Solver('QF_NRA')
+    let tactic = this.tactics.get(strategy.tactic)
+    if (tactic === undefined) {
+      tactic = new ctx.Tactic(strategy.tactic)
+      this.tactics.set(strategy.tactic, tactic)
+    }
+    const solver = tactic.solver()
+    if (strategy.tactic === 'qfnra-nlsat') {
+      for (const [name, value] of Object.entries(strategy.params ?? {})) solver.set(name, value)
+    }
+    return solver
   }
 
   private async reinitialize(): Promise<void> {
@@ -962,7 +1010,14 @@ export class WrappedSolver {
     }
   }
 
-  async solve(smtlib_string: string, timeout_ms: number, abort_signal?: AbortSignal, cancel_fallback?: () => Promise<undefined>): Promise<WrappedSolverResult> {
+  /**
+   * `attempts` are tried first, each for its own short time, and the first
+   * SAT or UNSAT answer is returned; then `smtlib_string` gets the rest of
+   * `timeout_ms`. The time limit covers the whole solve, because the page
+   * cancels a solve when it runs out. The attempts together use at most
+   * PORTFOLIO_SHARE of it: their times are scaled down for a short limit.
+   */
+  async solve(smtlib_string: string, timeout_ms: number, abort_signal?: AbortSignal, cancel_fallback?: () => Promise<undefined>, attempts: readonly SolverAttempt[] = []): Promise<WrappedSolverResult> {
     // On cancel, attempt interrupt.
     // If the interrupt succeeds within a certain timeout, resolve with a 'cancel' status.
     // If the interrupt does NOT succeed within the timeout, resolve anyway with a 'cancel' status.
@@ -978,67 +1033,97 @@ export class WrappedSolver {
         }
 
         const used_ctx = this.get_context(this.z3_interface)
-        const solver = new used_ctx.Solver('QF_NRA')
-        // The model holds its own reference, so the solver can be freed as
-        // soon as this solve is over.
-        const release_solver = () => {
-          try {
-            solver.release()
-          } catch (error) {
-            console.error('Unable to release the Z3 solver', error)
-          }
-        }
-        solver.set('timeout', timeout_ms)
-
-        try {
-          solver.fromString(smtlib_string)
-        } catch (e: any) {
-          console.error('smtlib_lines:\n', smtlib_string)
-          release_solver()
-          throw e
-        }
-
         const on_abort = () => {
           used_ctx.interrupt()
         }
         abort_signal?.addEventListener('abort', on_abort)
 
-        try {
-          const result = await solver.check()
-          if (result === 'sat') {
-            const model = solver.model()
-            const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
-              return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re)
-            }
-            const state_assignments = await model_to_assignments(used_ctx, model)
-            return { status: 'sat', evaluate, state_assignments, variable_assignments: {} }
-          } else if (result === 'unknown') {
-            let reason: string | undefined
+        // One attempt: a fresh solver for this input and strategy. A short
+        // attempt is also interrupted if Z3 overruns its time limit, which
+        // the smt strategy can do by seconds.
+        const attempt = async (input: string, strategy: SolverStrategy, ms: number, backstop: boolean): Promise<WrappedSolverResult> => {
+          const solver = this.make_solver(used_ctx, strategy)
+          // The model holds its own reference, so the solver can be freed as
+          // soon as this attempt is over.
+          const release_solver = () => {
             try {
-              reason = solver.reasonUnknown()
-            } catch {
-              reason = undefined
+              solver.release()
+            } catch (error) {
+              console.error('Unable to release the Z3 solver', error)
             }
-            return reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason }
-          } else {
-            return { status: result }
           }
-        } catch (e: any) {
-          const message = String(e?.message ?? e)
-          if (/abort|out of memory|\boom\b/i.test(message)) {
-            // Z3 itself died (typically it ran out of memory on a very hard
-            // problem). That instance cannot be used again, so load a fresh
-            // one; otherwise every later solve would fail until a page reload.
-            void this.reinitialize().catch((error) => {
-              console.error('Z3 reinitialization failed after a Z3 abort', error)
-            })
+          solver.set('timeout', ms)
+
+          try {
+            solver.fromString(input)
+          } catch (e: any) {
+            console.error('smtlib_lines:\n', input)
+            release_solver()
+            throw e
           }
-          return { status: 'exception', message }
-        } finally {
-          abort_signal?.removeEventListener('abort', on_abort)
-          release_solver()
+
+          const overrun = backstop ? setTimeout(() => used_ctx.interrupt(), ms + BACKSTOP_MS) : undefined
+          try {
+            const result = await solver.check()
+            clearTimeout(overrun)
+            if (result === 'sat') {
+              const model = solver.model()
+              const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
+                return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re)
+              }
+              const state_assignments = await model_to_assignments(used_ctx, model)
+              return { status: 'sat', evaluate, state_assignments, variable_assignments: {} }
+            } else if (result === 'unknown') {
+              let reason: string | undefined
+              try {
+                reason = solver.reasonUnknown()
+              } catch {
+                reason = undefined
+              }
+              return reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason }
+            } else {
+              return { status: result }
+            }
+          } catch (e: any) {
+            const message = String(e?.message ?? e)
+            if (/abort|out of memory|\boom\b/i.test(message)) {
+              // Z3 itself died (typically it ran out of memory on a very hard
+              // problem). That instance cannot be used again, so load a fresh
+              // one; otherwise every later solve would fail until a page reload.
+              void this.reinitialize().catch((error) => {
+                console.error('Z3 reinitialization failed after a Z3 abort', error)
+              })
+            }
+            return { status: 'exception', message }
+          } finally {
+            clearTimeout(overrun)
+            release_solver()
+          }
         }
 
+        const started = performance.now()
+        const planned = attempts.reduce((total, step) => total + step.ms, 0)
+        const scale = planned === 0 ? 1 : Math.min(1, PORTFOLIO_SHARE * timeout_ms / planned)
+        try {
+          for (const step of attempts) {
+            if (abort_signal?.aborted) return { status: 'cancelled' }
+            let result: WrappedSolverResult
+            try {
+              result = await attempt(step.smtlib, step.strategy, Math.max(1, Math.round(step.ms * scale)), true)
+            } catch (error) {
+              // An alternative input that Z3 cannot read is skipped.
+              console.error('Skipping a solver attempt', error)
+              continue
+            }
+            if (result.status === 'sat' || result.status === 'unsat') return result
+            // Z3 has stopped working; the usual attempt could not run either.
+            if (result.status === 'exception' && /abort|out of memory|\boom\b/i.test(result.message)) return result
+          }
+          if (abort_signal?.aborted) return { status: 'cancelled' }
+          return await attempt(smtlib_string, { tactic: 'default' }, Math.max(1, Math.round(timeout_ms - (performance.now() - started))), false)
+        } finally {
+          abort_signal?.removeEventListener('abort', on_abort)
+        }
       },
       async () => {  // on_cancel
         // Reinitialize Z3 after any cancel - the context may be in a bad state after interrupt
