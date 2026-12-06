@@ -2,6 +2,30 @@
 
 > **Note:** This is a local build for deployment to fitelson.org.
 
+## Unreleased (branch z3-input-optimization)
+
+- Before the usual solver input, a solve now tries a few exact
+  reformulations for a short time each (`src/solver_inputs.ts`): the
+  probabilities that occur in the problem as the unknowns, the same with every
+  comparison cleared of fractions, and the usual input with another Z3
+  variable order. The first SAT or UNSAT answer is used; otherwise the usual
+  input gets the rest of the time limit.
+- Measured through the page's solve path with the 60-second limit: on the 102
+  cases of `probability_table_generator_inputs.txt` (each problem with and
+  without Regular), 102 answered instead of 96, total time 25 s instead of
+  650 s; on 60 further cases from the other example files and the test suites,
+  58 instead of 56, 125 s instead of 343 s. No case answered before was lost,
+  no verdict changed, and every model was checked against the constraints. The
+  four-way independence problem takes about 0.2 s.
+- Trade-off: the short attempts use up to 15% of the time limit (9 s of the
+  default 60 s), and the usual input gets the rest. A problem that only the
+  usual input can answer, and only in the last 15% of the limit, now reaches
+  the limit. Problems the usual input answers almost at once can take up to
+  about 2 s longer, while the attempts run first.
+- Translated constraints, "Save translated constraints" and "Save SMTLIB input"
+  are unchanged: they show and save the usual input, also when another input
+  gave the answer.
+
 ## 2026-12-01
 
 - Refreshed the build and test toolchain: Vite 8.4.0, Vitest 5.1.2,
