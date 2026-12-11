@@ -95,12 +95,13 @@ describe('pr_sat_wrapped', () => {
     const z3 = await init_z3()
     const solver = new WrappedSolver(z3, async () => z3)
     const start = performance.now()
+    // No solver input or strategy answers this problem quickly.
     const { output } = await solve(solver, [
-      'Pr(X & Y) = Pr(X) * Pr(Y)', 'Pr(X & Z) = Pr(X) * Pr(Z)', 'Pr(Y & Z) = Pr(Y) * Pr(Z)',
-      'Pr(X & U) = Pr(X) * Pr(U)', 'Pr(Y & U) = Pr(Y) * Pr(U)', 'Pr(Z & U) = Pr(Z) * Pr(U)',
-      'Pr(X & Y & Z) = Pr(X) * Pr(Y) * Pr(Z)', 'Pr(X & Y & U) = Pr(X) * Pr(Y) * Pr(U)',
-      'Pr(X & Z & U) = Pr(X) * Pr(Z) * Pr(U)', 'Pr(Y & Z & U) = Pr(Y) * Pr(Z) * Pr(U)',
-      'Pr(X & Y & Z & U) ≠ Pr(X) * Pr(Y) * Pr(Z) * Pr(U)',
+      'Pr(A)^5 + Pr(B)^5 + Pr(C)^5 = 1/3',
+      'Pr(A & B)^3 = Pr(C | A)^2 * Pr(B)',
+      'Pr(A & C) * Pr(B & C) * Pr(A & B) = 1/1000',
+      'Pr(A | B & C) > Pr(A)^2 + 1/5',
+      'Pr(D | A) = Pr(D | ~A)^3 + 1/4',
     ], 1000)
     expect(output.status).toBe('unknown')
     expect(performance.now() - start).toBeGreaterThanOrEqual(900)

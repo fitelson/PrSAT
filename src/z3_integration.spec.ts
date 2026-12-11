@@ -162,7 +162,7 @@ describe('WrappedSolver', () => {
 
     const result = await pr_sat_wrapped(fake_solver, tt, constraints)
     expect(result.solver_output.status).toBe('unknown')
-    expect(sent).toContain('(/')
+    expect(result.smtlib_input).toContain('(/')
     expect(sent).toContain('(assert')
   })
 
