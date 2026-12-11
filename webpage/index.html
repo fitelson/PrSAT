@@ -261,6 +261,26 @@
             background: var(--bg-alt);
         }
         
+        /* Collapsible What's New details */
+        details.whats-new-details {
+            background: var(--bg-alt);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 0.75rem 1.25rem;
+            margin-top: 0.75rem;
+        }
+
+        details.whats-new-details summary {
+            cursor: pointer;
+            font-weight: 600;
+            color: var(--accent-dark);
+            list-style-position: outside;
+        }
+
+        details.whats-new-details[open] summary {
+            margin-bottom: 0.75rem;
+        }
+
         /* Footer */
         footer {
             background: var(--primary-dark);
@@ -310,14 +330,13 @@
     <nav>
         <ul>
             <li><a href="#about">About</a></li>
-            <li><a href="#whats-new">What's New</a></li>
             <li><a href="#try-it">Try It</a></li>
             <li><a href="#syntax">Syntax</a></li>
             <li><a href="#results">Results</a></li>
             <li><a href="#source-code">Source Code</a></li>
             <li><a href="#reference">Reference</a></li>
             <li><a href="#contact">Contact</a></li>
-            <li><a href="#mathematica"><em>Mathematica v.</em></a></li>
+            <li><a href="#whats-new">What's New</a></li>
         </ul>
     </nav>
     
@@ -334,60 +353,6 @@
                 PrSAT requires only a web browser — no installation 
                 or software licenses required. Just enter your constraints and click "Find Model".
             </p>
-        </section>
-
-        <section id="whats-new">
-            <h2>What's New in PrSAT 3.1</h2>
-            <p>
-                <strong>PrSAT 3.1</strong> (December 2026) introduces an exact algebraic preprocessing and
-                multi-strategy solving pipeline on top of <strong>Z3 5.5.0</strong> (WebAssembly) — discovered
-                and implemented with <strong>Gemini 4 Neon</strong> — while keeping
-                PrSAT a 100% exact decision procedure: no numerical approximations, and Regularity
-                (strictly positive state probabilities) is always enforced whenever selected.
-            </p>
-            <ul>
-                <li>
-                    <strong>Clique (junction-tree) decomposition:</strong> When probability terms cluster into
-                    disjoint or tree-structured groups of sentence letters (for example, comparing confirmation
-                    measures across multiple argument pairs, or conditional chains), PrSAT solves over the much
-                    smaller marginal clusters and reconstructs the exact joint probability table (reducing
-                    64- and 256-state problems to 10–28 variables).
-                </li>
-                <li>
-                    <strong>Coarsest distinguishing partition:</strong> Atomic states that have identical truth-values
-                    on every event occurring in the constraints are merged before solving and split evenly afterward,
-                    preserving both exactness and Regularity.
-                </li>
-                <li>
-                    <strong>Zero-state propagation &amp; constant folding:</strong> Top-level constraints that force
-                    zero-probability states (such as <code>Pr(B | H &amp; R) = 1</code> or <code>Pr(E) = 0</code>)
-                    eliminate those states up front and simplify dependent expressions before calling Z3.
-                </li>
-                <li>
-                    <strong>Linear fast path (<code>QF_LRA</code>):</strong> Purely linear constraint sets (including
-                    conditional-probability equalities and inequalities with constant bounds) are routed directly to
-                    Z3's exact linear simplex solver instead of nonlinear arithmetic.
-                </li>
-                <li>
-                    <strong>Projective scaling:</strong> Homogeneous problems with a known-positive state fix that
-                    state to <code>1</code> (dropping the dense sum-to-one substitution) and normalize the model
-                    afterward.
-                </li>
-                <li>
-                    <strong>Multi-strategy exact portfolio:</strong> Combines probability-term coordinate bases,
-                    fraction clearing with exact common-denominator cancellation, preprocessed Z3 5.5.0
-                    <code>nlsat</code> variable-ordering tactics, and sound one-sided Regularity monotonicity checks
-                    (a non-regular check is accepted only if it proves UNSAT; a regular check is accepted only if it
-                    finds a SAT model). For top-level sums and averages of rational or conditional terms (such as
-                    coherence measures), a sound UNSAT-only sum-sign case split decouples their denominators before
-                    solving.
-                </li>
-                <li>
-                    <strong>Faster page loads:</strong> The Z3 WebAssembly engine (~39 MB uncompressed) is now
-                    compressed in transit (~9 MB on first visit) and cached under a content hash so repeat visits
-                    load immediately without re-downloading it.
-                </li>
-            </ul>
         </section>
         
         <section id="try-it">
@@ -591,12 +556,62 @@
                 <a href="http://fitelson.org">Branden Fitelson</a>.
             </p>
         </section>
-        
-        <section id="mathematica">
-            <h2><em>Mathematica</em> Version of PrSAT 3.0</h2>
+
+        <section id="whats-new">
+            <h2>What's New in PrSAT 3.1</h2>
             <p>
-                A fully revamped and upgraded version 3.0 of the PrSAT <em>Mathematica</em> package (now with external SMT-solver support) is available (from <a href="http://fitelson.org">Branden Fitelson</a>) upon request.
+                <strong>PrSAT 3.1</strong> (December 2026) introduces an exact algebraic preprocessing and
+                multi-strategy solving pipeline on top of <strong>Z3 5.5.0</strong> (WebAssembly) — discovered
+                and implemented with <strong>Gemini 4 Neon</strong> — while keeping
+                PrSAT a 100% exact decision procedure: no numerical approximations, and Regularity
+                (strictly positive state probabilities) is always enforced whenever selected.
             </p>
+            <details class="whats-new-details">
+                <summary>View details of the PrSAT 3.1 solver optimizations and caching improvements</summary>
+                <ul>
+                    <li>
+                        <strong>Clique (junction-tree) decomposition:</strong> When probability terms cluster into
+                        disjoint or tree-structured groups of sentence letters (for example, comparing confirmation
+                        measures across multiple argument pairs, or conditional chains), PrSAT solves over the much
+                        smaller marginal clusters and reconstructs the exact joint probability table (reducing
+                        64- and 256-state problems to 10–28 variables).
+                    </li>
+                    <li>
+                        <strong>Coarsest distinguishing partition:</strong> Atomic states that have identical truth-values
+                        on every event occurring in the constraints are merged before solving and split evenly afterward,
+                        preserving both exactness and Regularity.
+                    </li>
+                    <li>
+                        <strong>Zero-state propagation &amp; constant folding:</strong> Top-level constraints that force
+                        zero-probability states (such as <code>Pr(B | H &amp; R) = 1</code> or <code>Pr(E) = 0</code>)
+                        eliminate those states up front and simplify dependent expressions before calling Z3.
+                    </li>
+                    <li>
+                        <strong>Linear fast path (<code>QF_LRA</code>):</strong> Purely linear constraint sets (including
+                        conditional-probability equalities and inequalities with constant bounds) are routed directly to
+                        Z3's exact linear simplex solver instead of nonlinear arithmetic.
+                    </li>
+                    <li>
+                        <strong>Projective scaling:</strong> Homogeneous problems with a known-positive state fix that
+                        state to <code>1</code> (dropping the dense sum-to-one substitution) and normalize the model
+                        afterward.
+                    </li>
+                    <li>
+                        <strong>Multi-strategy exact portfolio:</strong> Combines probability-term coordinate bases,
+                        fraction clearing with exact common-denominator cancellation, preprocessed Z3 5.5.0
+                        <code>nlsat</code> variable-ordering tactics, and sound one-sided Regularity monotonicity checks
+                        (a non-regular check is accepted only if it proves UNSAT; a regular check is accepted only if it
+                        finds a SAT model). For top-level sums and averages of rational or conditional terms (such as
+                        coherence measures), a sound UNSAT-only sum-sign case split decouples their denominators before
+                        solving.
+                    </li>
+                    <li>
+                        <strong>Faster page loads:</strong> The Z3 WebAssembly engine (~39 MB uncompressed) is now
+                        compressed in transit (~9 MB on first visit) and cached under a content hash so repeat visits
+                        load immediately without re-downloading it.
+                    </li>
+                </ul>
+            </details>
         </section>
     </main>
     
