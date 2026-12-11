@@ -1001,6 +1001,8 @@ export type SolverAttempt = {
   accept?: AttemptAccept
   lift?: ModelLift
   full_budget?: boolean
+  /** Sound unsat-only case split: returns UNSAT iff every branch returns UNSAT. */
+  unsat_branches?: string[]
 }
 
 type SolverOptions2 = {
@@ -1376,7 +1378,20 @@ export class WrappedSolver {
               : Math.min(Math.max(1, Math.round(remaining)), Math.max(1, Math.round(step.ms * scale)))
             let result: WrappedSolverResult
             try {
-              result = await attempt(step.smtlib, step.strategy, slice_ms, !step.full_budget, step.lift ?? { kind: 'direct' }, step.accept ?? 'both')
+              if (step.unsat_branches !== undefined && step.unsat_branches.length > 0) {
+                const branch_ms = Math.max(1, Math.floor(slice_ms / step.unsat_branches.length))
+                result = { status: 'unsat' }
+                for (const branch_smt of step.unsat_branches) {
+                  if (abort_signal?.aborted) return { status: 'cancelled' }
+                  const br = await attempt(branch_smt, step.strategy, branch_ms, true, { kind: 'direct' }, 'unsat-only')
+                  if (br.status !== 'unsat') {
+                    result = br
+                    break
+                  }
+                }
+              } else {
+                result = await attempt(step.smtlib, step.strategy, slice_ms, !step.full_budget, step.lift ?? { kind: 'direct' }, step.accept ?? 'both')
+              }
             } catch (error) {
               // An alternative input that Z3 cannot read is skipped.
               console.error('Skipping a solver attempt', error)
