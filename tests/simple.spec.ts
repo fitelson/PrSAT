@@ -325,31 +325,31 @@ const cancel_solve = async (page: Page, timeout_ms?: number): Promise<void> => {
 }
 
   // This problem was picked because it should take a while to solve.
+// The solver tries several inputs and strategies (see src/solver_inputs.ts).
+// None of them answers this problem quickly, so it keeps a solve running.
 const LONGISH_SOLVE: string[] = [
-  'Pr(B | A) > Pr(B)',
-  'Pr(C | A) > Pr(C)',
-  'Pr(C | A) - Pr(C) = Pr(C | A & B) - Pr(C | B)',
-  'Pr(B \\/ C | A) <= Pr(B \\/ C)',
+  'Pr(A)^5 + Pr(B)^5 + Pr(C)^5 = 1/3',
+  'Pr(A & B)^3 = Pr(C | A)^2 * Pr(B)',
+  'Pr(A & C) * Pr(B & C) * Pr(A & B) = 1/1000',
+  'Pr(A | B & C) > Pr(A)^2 + 1/5',
+  'Pr(D | A) = Pr(D | ~A)^3 + 1/4',
 ]
+// A satisfiable problem that stays in flight long enough to inspect the
+// no-model state (3-way independence now solves in ~15 ms).
 const MEDIUM_SOLVE: string[] = [
-  'Pr(A & B) = Pr(A) * Pr(B)',
-  'Pr(A & C) = Pr(A) * Pr(C)',
-  'Pr(B & C) = Pr(B) * Pr(C)',
-  'Pr(A & B & C) ≠ Pr(A) * Pr(B) * Pr(C)',
+  'Pr(X & Y) = Pr(X) * Pr(Y)', 'Pr(X & Z) = Pr(X) * Pr(Z)', 'Pr(X & U) = Pr(X) * Pr(U)', 'Pr(X & V) = Pr(X) * Pr(V)',
+  'Pr(Y & Z) = Pr(Y) * Pr(Z)', 'Pr(Y & U) = Pr(Y) * Pr(U)', 'Pr(Y & V) = Pr(Y) * Pr(V)',
+  'Pr(Z & U) = Pr(Z) * Pr(U)', 'Pr(Z & V) = Pr(Z) * Pr(V)', 'Pr(U & V) = Pr(U) * Pr(V)',
+  'Pr(X & Y & Z) = Pr(X) * Pr(Y) * Pr(Z)', 'Pr(X & Y & U) = Pr(X) * Pr(Y) * Pr(U)', 'Pr(X & Y & V) = Pr(X) * Pr(Y) * Pr(V)',
+  'Pr(X & Z & U) = Pr(X) * Pr(Z) * Pr(U)', 'Pr(X & Z & V) = Pr(X) * Pr(Z) * Pr(V)', 'Pr(X & U & V) = Pr(X) * Pr(U) * Pr(V)',
+  'Pr(Y & Z & U) = Pr(Y) * Pr(Z) * Pr(U)', 'Pr(Y & Z & V) = Pr(Y) * Pr(Z) * Pr(V)', 'Pr(Y & U & V) = Pr(Y) * Pr(U) * Pr(V)',
+  'Pr(Z & U & V) = Pr(Z) * Pr(U) * Pr(V)',
+  'Pr(X & Y & Z & U) = Pr(X) * Pr(Y) * Pr(Z) * Pr(U)', 'Pr(X & Y & Z & V) = Pr(X) * Pr(Y) * Pr(Z) * Pr(V)',
+  'Pr(X & Y & U & V) = Pr(X) * Pr(Y) * Pr(U) * Pr(V)', 'Pr(X & Z & U & V) = Pr(X) * Pr(Z) * Pr(U) * Pr(V)',
+  'Pr(Y & Z & U & V) = Pr(Y) * Pr(Z) * Pr(U) * Pr(V)',
+  'Pr(X & Y & Z & U & V) != Pr(X) * Pr(Y) * Pr(Z) * Pr(U) * Pr(V)',
 ]
-const SUPER_LONG_SOLVE: string[] = [
-  'Pr(X & Y) = Pr(X) * Pr(Y)',
-  'Pr(X & Z) = Pr(X) * Pr(Z)',
-  'Pr(Y & Z) = Pr(Y) * Pr(Z)',
-  'Pr(X & U) = Pr(X) * Pr(U)',
-  'Pr(Y & U) = Pr(Y) * Pr(U)',
-  'Pr(Z & U) = Pr(Z) * Pr(U)',
-  'Pr(X & Y & Z) = Pr(X) * Pr(Y) * Pr(Z)',
-  'Pr(X & Y & U) = Pr(X) * Pr(Y) * Pr(U)',
-  'Pr(X & Z & U) = Pr(X) * Pr(Z) * Pr(U)',
-  'Pr(Y & Z & U) = Pr(Y) * Pr(Z) * Pr(U)',
-  'Pr(X & Y & Z & U) ≠ Pr(X) * Pr(Y) * Pr(Z) * Pr(U)',
-]
+const SUPER_LONG_SOLVE: string[] = LONGISH_SOLVE
 const SHORT_WAIT_MS = 50
 
 test('cancelling shows cancel message', async ({ page }) => {
