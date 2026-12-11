@@ -22,7 +22,8 @@ import {
   real_expr_to_arith,
   WrappedSolver,
 } from './z3_integration'
-import { Context, Model } from 'z3-solver'
+import { Arith, Context, Model } from 'z3-solver'
+import { build_letk_solver_plan } from './solver_inputs'
 import {
   translate_constraint_or_real_expr_letk,
   translate_constraints_letk,
@@ -35,6 +36,7 @@ export const fancy_evaluate_constraint_or_real_expr_letk = async <CtxKey extends
   model: Model<CtxKey>,
   table: TruthTable,
   input: ConstraintOrRealExpr,
+  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
 ): Promise<FancyEvaluatorOutput> => {
   const free_sentence_vars = free_variables_in_constraint_or_real_expr(input, new LetterSet(), new LetterSet([...table.letters()]))
   const free_real_vars = free_real_variables_in_constraint_or_real_expr(input, new Set<string>())
@@ -54,7 +56,7 @@ export const fancy_evaluate_constraint_or_real_expr_letk = async <CtxKey extends
       )
       if (eliminated.tag !== 'constraint') throw new Error('Expected LET_K+ division guard after elimination')
       // true = model completion, so the eliminated state can be evaluated.
-      if (model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true).sexpr() === 'false') return true
+      if (model.eval(constraint_to_bool(ctx, model, eliminated.constraint, state_values), true).sexpr() === 'false') return true
     }
     return false
   }
@@ -65,7 +67,7 @@ export const fancy_evaluate_constraint_or_real_expr_letk = async <CtxKey extends
       table.n_states(), index_to_eliminate, { tag: 'constraint', constraint: guarded },
     )
     if (eliminated.tag !== 'constraint') throw new Error('Expected LET_K+ constraint after elimination')
-    const is_true = model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true).sexpr() === 'true'
+    const is_true = model.eval(constraint_to_bool(ctx, model, eliminated.constraint, state_values), true).sexpr() === 'true'
     // The flag tells the display that a zero denominator decided or affected the result.
     return has_undefined_term() ? { tag: 'bool-result', result: is_true, undefined_terms: true } : { tag: 'bool-result', result: is_true }
   }
@@ -76,7 +78,7 @@ export const fancy_evaluate_constraint_or_real_expr_letk = async <CtxKey extends
     table.n_states(), index_to_eliminate, translated_input,
   )
   if (eliminated.tag !== 'real_expr') throw new Error('Expected LET_K+ real expression after elimination')
-  return { tag: 'result', result: await expr_to_assignment(ctx, model, real_expr_to_arith(ctx, model, eliminated.real_expr)) }
+  return { tag: 'result', result: await expr_to_assignment(ctx, model, real_expr_to_arith(ctx, model, eliminated.real_expr, state_values)) }
 }
 
 type LETKSolverOptions = {
@@ -110,14 +112,6 @@ export const letk_sat_wrapped = async (
   )
   const smtlib_lines = constraints_to_smtlib_lines(table, index_to_eliminate, eliminated_constraints)
   const smtlib_string = smtlib_lines.map((line) => s_to_string(line, false)).join('\n')
-  const result = await solver.solve_with_evaluator(
-    smtlib_string,
-    timeout_ms,
-    (ctx, model) => async (event_table, input) =>
-      await fancy_evaluate_constraint_or_real_expr_letk(ctx, model, event_table, input),
-    abort_signal,
-    cancel_fallback,
-  )
   const output_constraints = {
     original: constraints,
     translated,
@@ -125,9 +119,35 @@ export const letk_sat_wrapped = async (
     eliminated: eliminated_constraints,
   }
 
+  const plan = build_letk_solver_plan(table, constraints, regular, smtlib_string)
+  if (plan.instant_unsat) {
+    return {
+      method: 'twist',
+      semantics: 'twist-letk',
+      constraints: output_constraints,
+      smtlib_input: smtlib_string + '\n(check-sat)',
+      solver_output: { status: 'unsat' },
+    }
+  }
+
+  const result = await solver.solve_with_evaluator(
+    plan.fallback_smtlib,
+    timeout_ms,
+    (ctx, model, state_values) => async (event_table, input) =>
+      await fancy_evaluate_constraint_or_real_expr_letk(ctx, model, event_table, input, state_values),
+    abort_signal,
+    cancel_fallback,
+    plan.attempts,
+    plan.fallback_lift,
+  )
+
   if (result.status === 'sat') {
-    const eliminated_value = await result.evaluate(table, { tag: 'real_expr', real_expr: redefinition })
-    if (eliminated_value.tag !== 'result') throw new Error('Unable to calculate the eliminated LET_K+ state')
+    let state_assignments = result.state_assignments
+    if (state_assignments[index_to_eliminate] === undefined) {
+      const eliminated_value = await result.evaluate(table, { tag: 'real_expr', real_expr: redefinition })
+      if (eliminated_value.tag !== 'result') throw new Error('Unable to calculate the eliminated LET_K+ state')
+      state_assignments = { ...state_assignments, [index_to_eliminate]: eliminated_value.result }
+    }
 
     // Values of the user's real variables, shown with the model.
     const variable_assignments: Record<string, ModelAssignmentOutput> = {}
@@ -144,7 +164,7 @@ export const letk_sat_wrapped = async (
       smtlib_input: smtlib_string + `\n(define-fun s_${index_to_eliminate} () Real ${s_to_string(real_expr_to_smtlib(redefinition), false)})\n(check-sat)\n(get-model)`,
       solver_output: {
         ...result,
-        state_assignments: { ...result.state_assignments, [index_to_eliminate]: eliminated_value.result },
+        state_assignments,
         variable_assignments,
       },
     }

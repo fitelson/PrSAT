@@ -14,6 +14,14 @@ AddType application/wasm .wasm
     </Files>
 </IfModule>
 
+# Compress text and WebAssembly in transit. The Z3 engine is 39 MB as stored
+# and about 9 MB compressed.
+<IfModule mod_deflate.c>
+    <IfModule mod_filter.c>
+        AddOutputFilterByType DEFLATE text/html text/css text/javascript application/javascript application/json application/wasm
+    </IfModule>
+</IfModule>
+
 # Cache content-hashed application assets aggressively.
 <FilesMatch "^index-[A-Za-z0-9_-]+\.(js|css)$">
     <IfModule mod_headers.c>
@@ -21,12 +29,20 @@ AddType application/wasm .wasm
     </IfModule>
 </FilesMatch>
 
-# Stable runtime filenames must be revalidated after upgrades.
+# Stable runtime filenames must be revalidated unless versioned.
 <FilesMatch "^(z3-built\.(js|wasm)|coi-serviceworker\.js)$">
     <IfModule mod_headers.c>
         Header set Cache-Control "no-cache"
     </IfModule>
 </FilesMatch>
+
+# The page asks for the Z3 engine as z3-built.js?v=<hash of the engine files>.
+# A new engine has a new address, so that address can be cached for good.
+<If "%{QUERY_STRING} =~ /^v=[0-9a-f]+$/ && %{REQUEST_URI} =~ m#/z3-built\.(js|wasm)$#">
+    <IfModule mod_headers.c>
+        Header set Cache-Control "public, max-age=31536000, immutable"
+    </IfModule>
+</If>
 
 <FilesMatch "\.(html)$">
     <IfModule mod_headers.c>

@@ -327,10 +327,11 @@ const cancel_solve = async (page: Page, timeout_ms?: number): Promise<void> => {
 
   // This problem was picked because it should take a while to solve.
 const LONGISH_SOLVE: string[] = [
-  'Pr(B | A) > Pr(B)',
-  'Pr(C | A) > Pr(C)',
-  'Pr(C | A) - Pr(C) = Pr(C | A & B) - Pr(C | B)',
-  'Pr(B \\/ C | A) <= Pr(B \\/ C)',
+  'Pr(A)^5 + Pr(~A)^5 + Pr(B)^5 + Pr(~B)^5 = 1/3',
+  'Pr(A & B)^3 = Pr(B | A)^2 * Pr(~A)',
+  'Pr(A & ~B) * Pr(~A & B) * Pr(oA & oB) = 1/1000',
+  'Pr(A | B) > Pr(oA)^2 + 1/5',
+  'Pr(B | ~A) = Pr(oB | A)^3 + 1/4',
 ]
 const SUPER_LONG_SOLVE: string[] = [
   'Pr(X & Y) = Pr(X) * Pr(Y)',
@@ -665,12 +666,7 @@ test('reaching the time limit is reported as a timeout', async ({ page }) => {
   // Z3 cannot decide this within two seconds, and with only 36 LET_K+ states
   // it stops promptly at the limit. (On a much larger table Z3 can overrun its
   // limit by seconds; the countdown then cancels the solve instead.)
-  await set_block_input(page, TestId.generic_multi_input('constraints'), [
-    'Pr(A & B) = Pr(A) * Pr(B)',
-    'Pr(A & ~B) != Pr(A) * Pr(~B)',
-    'Pr(oA) = 1',
-    'Pr(oB) = 1',
-  ])
+  await set_block_input(page, TestId.generic_multi_input('constraints'), LONGISH_SOLVE)
   const seconds = page.getByTestId(TestId.timeout.id).getByTestId(TestId.timeout.seconds)
   await seconds.fill('2')
   await seconds.blur()

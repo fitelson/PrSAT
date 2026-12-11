@@ -140,7 +140,11 @@ describe('letk_sat_wrapped', () => {
     const start = performance.now()
     // The Chromium timeout regression uses this problem too.
     const { output } = await solve(solver, [
-      'Pr(A & B) = Pr(A) * Pr(B)', 'Pr(A & ~B) != Pr(A) * Pr(~B)', 'Pr(oA) = 1', 'Pr(oB) = 1',
+      'Pr(A)^5 + Pr(~A)^5 + Pr(B)^5 + Pr(~B)^5 = 1/3',
+      'Pr(A & B)^3 = Pr(B | A)^2 * Pr(~A)',
+      'Pr(A & ~B) * Pr(~A & B) * Pr(oA & oB) = 1/1000',
+      'Pr(A | B) > Pr(oA)^2 + 1/5',
+      'Pr(B | ~A) = Pr(oB | A)^3 + 1/4',
     ], 1000)
     expect(output.status).toBe('unknown')
     if (output.status === 'unknown') expect(output.reason).toBe('timeout')
