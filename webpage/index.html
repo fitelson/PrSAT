@@ -375,9 +375,12 @@
                 </li>
                 <li>
                     <strong>Multi-strategy exact portfolio:</strong> Combines probability-term coordinate bases,
-                    fraction clearing, preprocessed Z3 5.5.0 <code>nlsat</code> variable-ordering tactics, and sound
-                    one-sided Regularity monotonicity checks (a non-regular check is accepted only if it proves UNSAT;
-                    a regular check is accepted only if it finds a SAT model).
+                    fraction clearing with exact common-denominator cancellation, preprocessed Z3 5.5.0
+                    <code>nlsat</code> variable-ordering tactics, and sound one-sided Regularity monotonicity checks
+                    (a non-regular check is accepted only if it proves UNSAT; a regular check is accepted only if it
+                    finds a SAT model). For top-level sums and averages of rational or conditional terms (such as
+                    coherence measures), a sound UNSAT-only sum-sign case split decouples their denominators before
+                    solving.
                 </li>
                 <li>
                     <strong>Faster page loads:</strong> The Z3 WebAssembly engine (~39 MB uncompressed) is now
