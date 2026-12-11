@@ -3,6 +3,7 @@
 - [Koissi Adjorlolo](https://github.com/imapersonman)
 - [Claude](https://claude.ai/code) (AI pair programmer)
 - [Codex](https://openai.com/codex/) (AI pair programmer)
+- [Gemini 4 Neon](https://deepmind.google/technologies/gemini/) (AI pair programmer — PrSAT 3.1 exact structural reductions and solver optimizations)
 - [Branden Fitelson](https://github.com/fitelson)
 
 ## Installation

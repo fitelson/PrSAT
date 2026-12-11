@@ -1,52 +1,105 @@
-// Alternative solver inputs and the order in which a solve tries them.
+// Exact structural reductions, alternative solver inputs, and portfolio plan
+// for classical PrSAT 3.1.
 //
-// The usual input has one unknown per state of the truth table (a_1 ... a_n,
-// the last one eliminated). Each input here is an exact reformulation of the
-// same problem: it has the same models over a_1 ... a_n and so the same
-// verdict. Run time on these nonlinear problems depends very strongly on the
-// form of the input and on Z3's variable order, so a solve tries several
-// short attempts first and then the usual input with the full time limit.
-import { constraint_to_smtlib, guard_div0_conditions_in_constraint, real_variable_id, state_index_id, translate, TruthTable } from './pr_sat'
+// The usual input declares one unknown per truth-table state (a_1 .. a_n,
+// eliminating the last one). Before falling back to that input, a solve builds
+// exact reformulations (and 100%-sound one-sided monotonicity shortcuts):
+//   1. Junction-tree (chordal clique) decomposition across letter co-occurrence
+//      clusters, reducing 2^(sum k_j) states to sum 2^(k_j) marginal states.
+//   2. Coarsest distinguishing partition (quotient sigma-algebra) per clique,
+//      merging states indistinguishable on every event and separator letter.
+//   3. Top-level zero-state propagation and sound constant folding (with
+//      instant UNSAT detection when a forced-zero bucket is known positive).
+//   4. Pure linear fast path (QF_LRA) when cleared constraints have degree <= 1.
+//   5. Projective scaling (homogeneous and generalized projective) when a
+//      strictly positive state is known, eliminating the sum=1 hyperplane.
+//   6. Term-coordinate reformulations (terms / terms_cleared) and preprocessed
+//      Z3 5.5.0 nlsat tactic pipelines.
+// Every SAT model from a reduced or projective input is lifted exactly back to
+// all 2^N original truth-table states (preserving Regularity a_i > 0 and exact
+// algebraic irrationals).
+import {
+  constraint_to_smtlib,
+  constraints_to_smtlib_lines,
+  eliminate_state_variable_index,
+  enrich_constraints,
+  guard_div0_conditions_in_constraint,
+  letter_string,
+  real_variable_id,
+  state_index_id,
+  translate,
+  TruthTable,
+} from './pr_sat'
 import { s_to_string } from './s'
-import type { PrSat } from './types'
+import type { PrSat, SentenceMap } from './types'
 
+type Sentence = PrSat['Sentence']
 type RealExpr = PrSat['RealExpr']
 type Constraint = PrSat['Constraint']
+type Letter = SentenceMap['letter']
 type StateSum = Extract<RealExpr, { tag: 'state_variable_sum' }>
 
-/**
- * `terms`: the unknowns are the probabilities that occur in the problem, such
- * as Pr(X & Y), completed by single states; every state probability is an
- * exact linear combination of them. `terms_cleared` does the same after
- * clearing every comparison of fractions.
- */
 export type SolverInputKind = 'terms' | 'terms_cleared'
 
 export type SolverStrategy =
+  | { tactic: 'qflra' }
   | { tactic: 'default' }
   | { tactic: 'qfnra-nlsat', params?: Record<string, number | boolean> }
+  | { tactic: 'pre-nlsat', params?: Record<string, number | boolean> }
   | { tactic: 'smt' }
 
-export type PortfolioStep = { input: 'states' | SolverInputKind, strategy: SolverStrategy, ms: number }
+export type AttemptAccept = 'both' | 'sat-only' | 'unsat-only'
 
 /**
- * The attempts made before the usual input gets the rest of the time limit.
- * Chosen from timings of the 51 problems in probability_table_generator_inputs.txt,
- * each with and without Regular, in the browser's Z3 build: every one of those
- * 102 cases is answered within its slice with a threefold margin. Together the
- * slices take 8.5 s, within 15% of the default 60-second limit; for a shorter
- * limit they are scaled down (PORTFOLIO_SHARE in z3_integration.ts).
+ * Exact recipe for lifting a SAT model on reduced or projective variables back
+ * to the full 2^N original truth-table states a_0 .. a_{n-1}.
  */
-export const PORTFOLIO: readonly PortfolioStep[] = [
-  { input: 'terms', strategy: { tactic: 'default' }, ms: 250 },
-  { input: 'terms', strategy: { tactic: 'qfnra-nlsat', params: { reorder: false } }, ms: 250 },
-  { input: 'terms', strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 1000 },
-  { input: 'states', strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 250 },
-  { input: 'terms', strategy: { tactic: 'smt' }, ms: 250 },
-  { input: 'terms_cleared', strategy: { tactic: 'default' }, ms: 500 },
-  { input: 'states', strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 3000 },
-  { input: 'terms_cleared', strategy: { tactic: 'default' }, ms: 3000 },
-]
+export type ReducedBucketExpr =
+  | { kind: 'zero' }
+  | { kind: 'one' }
+  | { kind: 'var', name: string }
+  | { kind: 'elim', others: string[] }
+
+export type ModelLift =
+  | { kind: 'direct' }
+  | {
+    kind: 'reduced'
+    cliques: Array<{
+      // Original state index i -> bucket index in this clique.
+      state_to_bucket: number[]
+      // Number of clique-local states merged into each bucket (all >= 1).
+      bucket_sizes: number[]
+      // Exact formula for each bucket's variable in the reduced Z3 model.
+      bucket_exprs: ReducedBucketExpr[]
+    }>
+    // When true (single clique), divide every bucket by the sum of all buckets.
+    projective: boolean
+    // Junction-tree separator marginals (computed in clique_a).
+    separators: Array<{
+      clique_a: number
+      // Original state index i -> separator assignment id (0 .. 2^|S|-1).
+      state_to_sep_id: number[]
+      // Separator assignment id -> bucket indices in clique_a matching it.
+      sep_buckets: number[][]
+    }>
+  }
+
+export type PlannedAttempt = {
+  smtlib: string
+  strategy: SolverStrategy
+  ms: number
+  accept?: AttemptAccept
+  lift?: ModelLift
+  // When true (e.g. exact QF_LRA fast path), give the attempt the full solve budget.
+  full_budget?: boolean
+}
+
+export type SolverPlan = {
+  instant_unsat: boolean
+  attempts: PlannedAttempt[]
+  fallback_smtlib: string
+  fallback_lift: ModelLift
+}
 
 // ---------- exact rationals ----------
 type Q = { n: bigint, d: bigint }
@@ -69,6 +122,9 @@ const is_zero = (a: Q): boolean => a.n === 0n
 
 // ---------- AST helpers ----------
 const lit = (value: bigint): RealExpr => ({ tag: 'literal', value: Number(value), source: value.toString() })
+const lit_num = (value: number): RealExpr => ({ tag: 'literal', value, ...(Number.isInteger(value) ? { source: value.toString() } : {}) })
+const is_lit = (e: RealExpr, v: number): boolean => e.tag === 'literal' && e.value === v
+
 const coefficient = (c: Q): RealExpr => {
   const size = q(c.n < 0n ? -c.n : c.n, c.d)
   const positive: RealExpr = size.d === 1n ? lit(size.n) : { tag: 'divide', numerator: lit(size.n), denominator: lit(size.d) }
@@ -88,6 +144,7 @@ const map_real = (e: RealExpr, f: (svs: StateSum) => RealExpr): RealExpr => {
     default: return { ...e, left: map_real(e.left, f), right: map_real(e.right, f) }
   }
 }
+
 const map_constraint = (c: Constraint, f: (e: RealExpr) => RealExpr, g: (c: Constraint) => Constraint = x => x): Constraint => {
   switch (c.tag) {
     case 'negation': return g({ ...c, constraint: map_constraint(c.constraint, f, g) })
@@ -98,29 +155,44 @@ const map_constraint = (c: Constraint, f: (e: RealExpr) => RealExpr, g: (c: Cons
 }
 
 /** True when the expression is never negative in a probability model. */
-const nonnegative = (e: RealExpr): boolean => {
+const nonnegative_expr = (e: RealExpr, is_nonneg_var: (id: string) => boolean = () => false): boolean => {
   switch (e.tag) {
     case 'state_variable_sum': return true
+    case 'variable': return is_nonneg_var(e.id)
     case 'literal': return e.value >= 0
-    case 'plus': case 'multiply': return nonnegative(e.left) && nonnegative(e.right)
-    case 'divide': return nonnegative(e.numerator) && nonnegative(e.denominator)
-    case 'power': return nonnegative(e.base)
+    case 'plus': case 'multiply': return nonnegative_expr(e.left, is_nonneg_var) && nonnegative_expr(e.right, is_nonneg_var)
+    case 'divide': return nonnegative_expr(e.numerator, is_nonneg_var) && nonnegative_expr(e.denominator, is_nonneg_var)
+    case 'power': return nonnegative_expr(e.base, is_nonneg_var)
+    default: return false
+  }
+}
+
+/** True when the expression is guaranteed strictly positive in every model of the current reduction. */
+const strictly_positive_expr = (e: RealExpr, positive_vars: ReadonlySet<string>): boolean => {
+  switch (e.tag) {
+    case 'literal': return e.value > 0
+    case 'variable': return positive_vars.has(e.id)
+    case 'plus': {
+      const lp = strictly_positive_expr(e.left, positive_vars)
+      const rp = strictly_positive_expr(e.right, positive_vars)
+      const ln = nonnegative_expr(e.left, id => id.startsWith('@b_'))
+      const rn = nonnegative_expr(e.right, id => id.startsWith('@b_'))
+      return (lp && rn) || (rp && ln)
+    }
+    case 'multiply': return strictly_positive_expr(e.left, positive_vars) && strictly_positive_expr(e.right, positive_vars)
+    case 'divide': return strictly_positive_expr(e.numerator, positive_vars) && strictly_positive_expr(e.denominator, positive_vars)
+    case 'power': return strictly_positive_expr(e.base, positive_vars)
     default: return false
   }
 }
 
 // ---------- clearing fractions ----------
-// Every expression is written as a numerator over a list of denominator
-// factors, and each comparison is multiplied through: by a factor once when it
-// cannot be negative, by its square otherwise. This is exact wherever every
-// denominator is nonzero, and each comparison sits in a conjunction with the
-// guards that say exactly that (guard_div0_conditions_in_constraint).
 type Fraction = { n: RealExpr, d: RealExpr[] }
-const key = (e: RealExpr): string => JSON.stringify(e)
+const expr_key = (e: RealExpr): string => JSON.stringify(e)
 const without = (all: RealExpr[], remove: RealExpr[]): RealExpr[] => {
   const rest = [...all]
   for (const r of remove) {
-    const i = rest.findIndex(x => key(x) === key(r))
+    const i = rest.findIndex(x => expr_key(x) === expr_key(r))
     if (i >= 0) rest.splice(i, 1)
   }
   return rest
@@ -128,35 +200,35 @@ const without = (all: RealExpr[], remove: RealExpr[]): RealExpr[] => {
 const common = (a: RealExpr[], b: RealExpr[]): RealExpr[] => {
   const rest = [...b], shared: RealExpr[] = []
   for (const x of a) {
-    const i = rest.findIndex(y => key(y) === key(x))
+    const i = rest.findIndex(y => expr_key(y) === expr_key(x))
     if (i >= 0) { shared.push(x); rest.splice(i, 1) }
   }
   return shared
 }
 const MAX_CLEARED_POWER = 8
-const fraction = (e: RealExpr): Fraction | undefined => {
+const to_fraction = (e: RealExpr): Fraction | undefined => {
   switch (e.tag) {
     case 'literal': case 'variable': case 'state_variable_sum': return { n: e, d: [] }
     case 'negative': {
-      const a = fraction(e.expr)
+      const a = to_fraction(e.expr)
       return a && { n: { tag: 'negative', expr: a.n }, d: a.d }
     }
     case 'plus': case 'minus': {
-      const a = fraction(e.left), b = fraction(e.right)
+      const a = to_fraction(e.left), b = to_fraction(e.right)
       if (!a || !b) return undefined
       const shared = common(a.d, b.d), da = without(a.d, shared), db = without(b.d, shared)
       return { n: { tag: e.tag, left: times(a.n, db), right: times(b.n, da) }, d: [...shared, ...da, ...db] }
     }
     case 'multiply': {
-      const a = fraction(e.left), b = fraction(e.right)
+      const a = to_fraction(e.left), b = to_fraction(e.right)
       return a && b ? { n: { tag: 'multiply', left: a.n, right: b.n }, d: [...a.d, ...b.d] } : undefined
     }
     case 'divide': {
-      const a = fraction(e.numerator), b = fraction(e.denominator)
+      const a = to_fraction(e.numerator), b = to_fraction(e.denominator)
       return a && b ? { n: times(a.n, b.d), d: [...a.d, b.n] } : undefined
     }
     case 'power': {
-      const a = fraction(e.base)
+      const a = to_fraction(e.base)
       const k = e.exponent.tag === 'literal' ? e.exponent.value
         : e.exponent.tag === 'negative' && e.exponent.expr.tag === 'literal' ? -e.exponent.expr.value : NaN
       if (!a || !Number.isInteger(k) || Math.abs(k) > MAX_CLEARED_POWER) return undefined
@@ -169,13 +241,14 @@ const fraction = (e: RealExpr): Fraction | undefined => {
     default: return undefined
   }
 }
-const clear_fractions = (c: Constraint): Constraint => map_constraint(c, e => e, node => {
+
+const clear_fractions = (c: Constraint, is_nonneg_var: (id: string) => boolean = () => false): Constraint => map_constraint(c, e => e, node => {
   if (node.tag === 'negation' || node.tag === 'conjunction' || node.tag === 'disjunction' || node.tag === 'conditional' || node.tag === 'biconditional') return node
-  const l = fraction(node.left), r = fraction(node.right)
+  const l = to_fraction(node.left), r = to_fraction(node.right)
   if (!l || !r || (l.d.length === 0 && r.d.length === 0)) return node
   const shared = common(l.d, r.d), dl = without(l.d, shared), dr = without(r.d, shared)
-  const signed = (xs: RealExpr[]): RealExpr[] => xs.filter(x => !nonnegative(x))
-  const unsigned = (xs: RealExpr[]): RealExpr[] => xs.filter(nonnegative)
+  const signed = (xs: RealExpr[]): RealExpr[] => xs.filter(x => !nonnegative_expr(x, is_nonneg_var))
+  const unsigned = (xs: RealExpr[]): RealExpr[] => xs.filter(x => nonnegative_expr(x, is_nonneg_var))
   // Multiply both sides by each positive factor once and by every other factor squared.
   const left = times(l.n, [...unsigned(dr), ...signed(dr), ...signed(dr), ...signed(dl), ...signed(shared)])
   const right = times(r.n, [...unsigned(dl), ...signed(dl), ...signed(dl), ...signed(dr), ...signed(shared)])
@@ -183,14 +256,8 @@ const clear_fractions = (c: Constraint): Constraint => map_constraint(c, e => e,
 })
 
 // ---------- term coordinates ----------
-// Beyond this the exact elimination is not worth its cost.
 const MAX_STATES_FOR_TERMS = 64
 
-/**
- * New unknowns: the state sums that occur in the constraints, completed by
- * single states, so that every state probability is an exact linear
- * combination of them. Undefined when there is no compound term to use.
- */
 const term_basis = (n: number, sets: number[][]) => {
   if (n > MAX_STATES_FOR_TERMS) return undefined
   const reduced: { pivot: number, row: Q[] }[] = []
@@ -212,7 +279,6 @@ const term_basis = (n: number, sets: number[][]) => {
     for (const i of set) v[i] = ONE
     return v
   }
-  // name undefined: the row of all ones, whose value is the constant 1.
   const rows: { vector: Q[], name: string | undefined }[] = []
   const everything = indicator(Array.from({ length: n }, (_, i) => i))
   independent(everything)
@@ -228,7 +294,6 @@ const term_basis = (n: number, sets: number[][]) => {
     const vector = indicator([i])
     if (independent(vector)) rows.push({ vector, name: state_index_id(i) })
   }
-  // Invert the matrix of rows by Gauss-Jordan elimination: a = inverse * y.
   const m = rows.map((r, i) => [...r.vector, ...Array.from({ length: n }, (_, k) => k === i ? ONE : ZERO)])
   for (let col = 0; col < n; col++) {
     let p = col
@@ -244,7 +309,6 @@ const term_basis = (n: number, sets: number[][]) => {
     }
   }
   const inverse = m.map(r => r.slice(n))
-  /** The sum of the given states, in the new unknowns. */
   const affine = (set: number[]): RealExpr => {
     const parts: RealExpr[] = []
     for (let k = 0; k < n; k++) {
@@ -273,17 +337,15 @@ const state_sets = (constraints: Constraint[]): number[][] => {
 }
 
 /**
- * The SMT-LIB input of the given kind, or undefined when it does not apply
- * (no compound probability term, or too many states). Every state a_i is
- * declared, so a model gives the probability of every state directly.
+ * The SMT-LIB input of the given kind (`terms` or `terms_cleared`), or
+ * undefined when it does not apply (no compound probability term, or > 64 states).
  */
 export const solver_input = (tt: TruthTable, constraints: Constraint[], regular: boolean, kind: SolverInputKind): string | undefined => {
   const n = tt.n_states()
   let guarded = translate(tt, constraints).map(guard_div0_conditions_in_constraint)
-  if (kind === 'terms_cleared') guarded = guarded.map(clear_fractions)
+  if (kind === 'terms_cleared') guarded = guarded.map(c => clear_fractions(c))
   const basis = term_basis(n, state_sets(guarded))
   if (basis === undefined) return undefined
-  // Unknown names are marked with '@' so that they bypass the v_ prefix of user variables.
   const emit = (c: Constraint): string => s_to_string(constraint_to_smtlib(c), false).split(real_variable_id('@')).join('')
   const state = (i: number): RealExpr => ({ tag: 'variable', id: `@${state_index_id(i)}` })
   const lines: string[] = ['(set-logic QF_NRA)']
@@ -297,4 +359,932 @@ export const solver_input = (tt: TruthTable, constraints: Constraint[], regular:
   for (let i = 0; i < n; i++) lines.push(`(assert ${emit({ tag: regular ? 'greater_than' : 'greater_than_or_equal', left: state(i), right: lit(0n) })})`)
   for (const c of guarded) lines.push(`(assert ${emit(map_constraint(c, e => map_real(e, svs => basis.affine(svs.indices))))})`)
   return lines.join('\n')
+}
+
+// ---------- structural reduction: clique tree + coarsest partition + zero propagation ----------
+const eval_sentence = (get: (l: Letter) => boolean, s: Sentence): boolean => {
+  switch (s.tag) {
+    case 'value': return s.value
+    case 'letter': return get(s)
+    case 'negation': return !eval_sentence(get, s.sentence)
+    case 'conjunction': return eval_sentence(get, s.left) && eval_sentence(get, s.right)
+    case 'disjunction': return eval_sentence(get, s.left) || eval_sentence(get, s.right)
+    case 'conditional': return !eval_sentence(get, s.left) || eval_sentence(get, s.right)
+    case 'biconditional': return eval_sentence(get, s.left) === eval_sentence(get, s.right)
+  }
+}
+
+const sentence_letters = (s: Sentence, out = new Set<string>()): Set<string> => {
+  switch (s.tag) {
+    case 'value': return out
+    case 'letter': out.add(letter_string(s)); return out
+    case 'negation': return sentence_letters(s.sentence, out)
+    default: sentence_letters(s.left, out); return sentence_letters(s.right, out)
+  }
+}
+
+const collect_pr_letter_sets = (constraints: Constraint[]): Set<string>[] => {
+  const sets: Set<string>[] = []
+  const visit_real = (e: RealExpr) => {
+    switch (e.tag) {
+      case 'probability': sets.push(sentence_letters(e.arg)); break
+      case 'given_probability': {
+        const s = sentence_letters(e.arg)
+        sentence_letters(e.given, s)
+        sets.push(s)
+        break
+      }
+      case 'negative': visit_real(e.expr); break
+      case 'power': visit_real(e.base); visit_real(e.exponent); break
+      case 'divide': visit_real(e.numerator); visit_real(e.denominator); break
+      case 'plus': case 'minus': case 'multiply': visit_real(e.left); visit_real(e.right); break
+      default: break
+    }
+  }
+  const visit_c = (c: Constraint) => {
+    switch (c.tag) {
+      case 'negation': visit_c(c.constraint); break
+      case 'conjunction': case 'disjunction': case 'conditional': case 'biconditional':
+        visit_c(c.left); visit_c(c.right); break
+      default: visit_real(c.left); visit_real(c.right); break
+    }
+  }
+  constraints.forEach(visit_c)
+  return sets
+}
+
+type CliqueTree = {
+  cliques: Letter[][]
+  edges: Array<{ a: number, b: number, sep: Letter[] }>
+}
+
+const build_clique_tree = (all_letters: Letter[], constraints: Constraint[]): CliqueTree => {
+  const n = all_letters.length
+  if (n <= 1) return { cliques: [all_letters], edges: [] }
+
+  const name_to_idx = new Map<string, number>()
+  all_letters.forEach((l, i) => name_to_idx.set(letter_string(l), i))
+
+  const adj: Set<number>[] = Array.from({ length: n }, () => new Set<number>())
+  for (const lset of collect_pr_letter_sets(constraints)) {
+    const idxs = [...lset].map(nm => name_to_idx.get(nm)).filter((x): x is number => x !== undefined)
+    for (let i = 0; i < idxs.length; i++) {
+      for (let j = i + 1; j < idxs.length; j++) {
+        adj[idxs[i]].add(idxs[j])
+        adj[idxs[j]].add(idxs[i])
+      }
+    }
+  }
+
+  // Min-fill triangulation to obtain maximal cliques.
+  const rem = new Set<number>(Array.from({ length: n }, (_, i) => i))
+  const work_adj = adj.map(s => new Set(s))
+  const raw_cliques: Set<number>[] = []
+
+  while (rem.size > 0) {
+    let best_v = -1, best_fill = Infinity, best_deg = Infinity
+    for (const v of rem) {
+      const nbrs = [...work_adj[v]].filter(u => rem.has(u))
+      let fill = 0
+      for (let i = 0; i < nbrs.length; i++) {
+        for (let j = i + 1; j < nbrs.length; j++) {
+          if (!work_adj[nbrs[i]].has(nbrs[j])) fill++
+        }
+      }
+      if (fill < best_fill || (fill === best_fill && nbrs.length < best_deg)) {
+        best_fill = fill; best_deg = nbrs.length; best_v = v
+      }
+    }
+    const nbrs = [...work_adj[best_v]].filter(u => rem.has(u))
+    raw_cliques.push(new Set<number>([best_v, ...nbrs]))
+    for (let i = 0; i < nbrs.length; i++) {
+      for (let j = i + 1; j < nbrs.length; j++) {
+        work_adj[nbrs[i]].add(nbrs[j])
+        work_adj[nbrs[j]].add(nbrs[i])
+      }
+    }
+    rem.delete(best_v)
+  }
+
+  const cliques_idx: number[][] = []
+  for (const c of raw_cliques) {
+    const c_sorted = [...c].sort((a, b) => a - b)
+    const c_key = c_sorted.join(',')
+    const is_sub = raw_cliques.some(other => {
+      if (other === c || other.size < c.size) return false
+      if (![...c].every(v => other.has(v))) return false
+      if (other.size > c.size) return true
+      return [...other].sort((a, b) => a - b).join(',') < c_key
+    })
+    if (!is_sub && !cliques_idx.some(prev => prev.join(',') === c_key)) {
+      cliques_idx.push(c_sorted)
+    }
+  }
+
+  // Maximum-weight spanning forest over cliques (weight = |separator|).
+  const m = cliques_idx.length
+  const cand_edges: Array<{ a: number, b: number, sep: number[] }> = []
+  for (let i = 0; i < m; i++) {
+    const si = new Set(cliques_idx[i])
+    for (let j = i + 1; j < m; j++) {
+      const sep = cliques_idx[j].filter(v => si.has(v))
+      if (sep.length > 0) cand_edges.push({ a: i, b: j, sep })
+    }
+  }
+  cand_edges.sort((x, y) => y.sep.length - x.sep.length)
+  const parent = Array.from({ length: m }, (_, i) => i)
+  const find = (x: number): number => parent[x] === x ? x : (parent[x] = find(parent[x]))
+  const edges: Array<{ a: number, b: number, sep: Letter[] }> = []
+  for (const e of cand_edges) {
+    const ra = find(e.a), rb = find(e.b)
+    if (ra !== rb) {
+      parent[ra] = rb
+      edges.push({ a: e.a, b: e.b, sep: e.sep.map(idx => all_letters[idx]) })
+    }
+  }
+
+  return {
+    cliques: cliques_idx.map(c => c.map(idx => all_letters[idx])),
+    edges,
+  }
+}
+
+// Homogeneity degree in state variables (undefined if inhomogeneous).
+const homog_degree = (e: RealExpr, is_state_var: (id: string) => boolean): number | 'zero' | undefined => {
+  switch (e.tag) {
+    case 'literal': return e.value === 0 ? 'zero' : 0
+    case 'variable': return is_state_var(e.id) ? 1 : 0
+    case 'negative': return homog_degree(e.expr, is_state_var)
+    case 'plus': case 'minus': {
+      const l = homog_degree(e.left, is_state_var), r = homog_degree(e.right, is_state_var)
+      if (l === undefined || r === undefined) return undefined
+      if (l === 'zero') return r
+      if (r === 'zero') return l
+      return l === r ? l : undefined
+    }
+    case 'multiply': {
+      const l = homog_degree(e.left, is_state_var), r = homog_degree(e.right, is_state_var)
+      if (l === undefined || r === undefined) return undefined
+      if (l === 'zero' || r === 'zero') return 'zero'
+      return l + r
+    }
+    case 'divide': {
+      const l = homog_degree(e.numerator, is_state_var), r = homog_degree(e.denominator, is_state_var)
+      if (l === undefined || r === undefined || r === 'zero') return undefined
+      if (l === 'zero') return 'zero'
+      return l - r
+    }
+    case 'power': {
+      const b = homog_degree(e.base, is_state_var)
+      const k = e.exponent.tag === 'literal' ? e.exponent.value
+        : e.exponent.tag === 'negative' && e.exponent.expr.tag === 'literal' ? -e.exponent.expr.value : NaN
+      if (b === undefined || !Number.isInteger(k)) return undefined
+      if (k === 0) return 0
+      if (b === 'zero') return k > 0 ? 'zero' : undefined
+      return b * k
+    }
+    default: return undefined
+  }
+}
+
+const constraint_is_homogeneous = (c: Constraint, is_state_var: (id: string) => boolean): boolean => {
+  switch (c.tag) {
+    case 'negation': return constraint_is_homogeneous(c.constraint, is_state_var)
+    case 'conjunction': case 'disjunction': case 'conditional': case 'biconditional':
+      return constraint_is_homogeneous(c.left, is_state_var) && constraint_is_homogeneous(c.right, is_state_var)
+    default: {
+      const l = homog_degree(c.left, is_state_var), r = homog_degree(c.right, is_state_var)
+      if (l === undefined || r === undefined) return false
+      if (l === 'zero' || r === 'zero') return true
+      return l === r
+    }
+  }
+}
+
+// Strict SMT-LIB2 QF_LRA check: in QF_LRA, multiplication is only permitted
+// when one factor is a syntactic numeric constant (literal, negation, or
+// literal/literal quotient), and division only by a nonzero numeric constant.
+const is_lra_const = (e: RealExpr): boolean => {
+  switch (e.tag) {
+    case 'literal': return true
+    case 'negative': return is_lra_const(e.expr)
+    case 'divide': return is_lra_const(e.numerator) && e.denominator.tag === 'literal' && e.denominator.value !== 0
+    default: return false
+  }
+}
+
+const poly_degree = (e: RealExpr): number | undefined => {
+  switch (e.tag) {
+    case 'literal': return 0
+    case 'variable': return 1
+    case 'negative': return poly_degree(e.expr)
+    case 'plus': case 'minus': {
+      const l = poly_degree(e.left), r = poly_degree(e.right)
+      return l === undefined || r === undefined ? undefined : Math.max(l, r)
+    }
+    case 'multiply': {
+      const l = poly_degree(e.left), r = poly_degree(e.right)
+      if (l === undefined || r === undefined || l + r > 1) return undefined
+      // SMT-LIB2 QF_LRA requires the constant side of `*` to be a syntactic constant.
+      if (l === 0 && !is_lra_const(e.left)) return undefined
+      if (r === 0 && !is_lra_const(e.right)) return undefined
+      return l + r
+    }
+    case 'divide': {
+      const l = poly_degree(e.numerator)
+      return l !== undefined && is_lra_const(e.denominator) && !is_lit(e.denominator, 0) ? l : undefined
+    }
+    case 'power': {
+      const b = poly_degree(e.base)
+      const k = e.exponent.tag === 'literal' ? e.exponent.value : NaN
+      if (b === undefined || !Number.isInteger(k) || k < 0) return undefined
+      return b * k <= 1 ? b * k : undefined
+    }
+    default: return undefined
+  }
+}
+
+const constraint_is_linear = (c: Constraint): boolean => {
+  switch (c.tag) {
+    case 'negation': return constraint_is_linear(c.constraint)
+    case 'conjunction': case 'disjunction': case 'conditional': case 'biconditional':
+      return constraint_is_linear(c.left) && constraint_is_linear(c.right)
+    default: {
+      const l = poly_degree(c.left), r = poly_degree(c.right)
+      return l !== undefined && r !== undefined && l <= 1 && r <= 1
+    }
+  }
+}
+
+// Sound constant folding: 0/d -> 0 and d/d -> 1 only when d is strictly positive (never 0).
+const simplify_real = (e: RealExpr, positive_vars: ReadonlySet<string>): RealExpr => {
+  switch (e.tag) {
+    case 'literal': case 'variable': return e
+    case 'negative': {
+      const inner = simplify_real(e.expr, positive_vars)
+      if (is_lit(inner, 0)) return lit_num(0)
+      if (inner.tag === 'negative') return inner.expr
+      return { tag: 'negative', expr: inner }
+    }
+    case 'plus': {
+      const l = simplify_real(e.left, positive_vars), r = simplify_real(e.right, positive_vars)
+      if (is_lit(l, 0)) return r
+      if (is_lit(r, 0)) return l
+      return { tag: 'plus', left: l, right: r }
+    }
+    case 'minus': {
+      const l = simplify_real(e.left, positive_vars), r = simplify_real(e.right, positive_vars)
+      if (is_lit(r, 0)) return l
+      if (is_lit(l, 0)) return simplify_real({ tag: 'negative', expr: r }, positive_vars)
+      if (expr_key(l) === expr_key(r)) return lit_num(0)
+      return { tag: 'minus', left: l, right: r }
+    }
+    case 'multiply': {
+      const l = simplify_real(e.left, positive_vars), r = simplify_real(e.right, positive_vars)
+      if (is_lit(l, 0) || is_lit(r, 0)) return lit_num(0)
+      if (is_lit(l, 1)) return r
+      if (is_lit(r, 1)) return l
+      return { tag: 'multiply', left: l, right: r }
+    }
+    case 'divide': {
+      const n = simplify_real(e.numerator, positive_vars), d = simplify_real(e.denominator, positive_vars)
+      if (is_lit(d, 1)) return n
+      if (strictly_positive_expr(d, positive_vars)) {
+        if (is_lit(n, 0)) return lit_num(0)
+        if (expr_key(n) === expr_key(d)) return lit_num(1)
+        if (n.tag === 'negative' && expr_key(n.expr) === expr_key(d)) return { tag: 'negative', expr: lit_num(1) }
+      }
+      return { tag: 'divide', numerator: n, denominator: d }
+    }
+    case 'power': {
+      const b = simplify_real(e.base, positive_vars)
+      if (e.exponent.tag === 'literal') {
+        if (e.exponent.value === 0) return lit_num(1)
+        if (e.exponent.value === 1) return b
+        if (is_lit(b, 0) && e.exponent.value > 0) return lit_num(0)
+        if (is_lit(b, 1)) return lit_num(1)
+      }
+      return { ...e, base: b }
+    }
+    default: return e
+  }
+}
+
+type ReducedEncoding = {
+  clique_count: number
+  bucket_count: number
+  active_count: number
+  original_states: number
+  zeroed_count: number
+  instant_unsat: boolean
+  is_linear: boolean
+  smt_base: string
+  smt_cleared: string
+  smt_linear?: string
+  lift_standard: ModelLift
+  smt_proj?: string
+  lift_proj?: ModelLift
+}
+
+const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boolean): ReducedEncoding => {
+  const all_letters = [...tt.letters()]
+  const tree = build_clique_tree(all_letters, constraints)
+  const clique_letter_sets = tree.cliques.map(c => new Set(c.map(letter_string)))
+
+  const find_clique = (s: Sentence): number => {
+    const ls = sentence_letters(s)
+    for (let i = 0; i < clique_letter_sets.length; i++) {
+      if ([...ls].every(nm => clique_letter_sets[i].has(nm))) return i
+    }
+    throw new Error('Sentence letters not contained in any clique.')
+  }
+
+  const clique_events: Sentence[][] = tree.cliques.map(() => [])
+  const add_event = (ci: number, s: Sentence) => clique_events[ci].push(s)
+  for (const e of tree.edges) {
+    for (const l of e.sep) {
+      add_event(e.a, l)
+      add_event(e.b, l)
+    }
+  }
+  const collect_ev_real = (e: RealExpr) => {
+    switch (e.tag) {
+      case 'probability': add_event(find_clique(e.arg), e.arg); break
+      case 'given_probability': {
+        const ci = find_clique({ tag: 'conjunction', left: e.arg, right: e.given })
+        add_event(ci, { tag: 'conjunction', left: e.arg, right: e.given })
+        add_event(ci, e.given)
+        break
+      }
+      case 'negative': collect_ev_real(e.expr); break
+      case 'power': collect_ev_real(e.base); collect_ev_real(e.exponent); break
+      case 'divide': collect_ev_real(e.numerator); collect_ev_real(e.denominator); break
+      case 'plus': case 'minus': case 'multiply': collect_ev_real(e.left); collect_ev_real(e.right); break
+      default: break
+    }
+  }
+  const collect_ev_c = (c: Constraint) => {
+    switch (c.tag) {
+      case 'negation': collect_ev_c(c.constraint); break
+      case 'conjunction': case 'disjunction': case 'conditional': case 'biconditional':
+        collect_ev_c(c.left); collect_ev_c(c.right); break
+      default: collect_ev_real(c.left); collect_ev_real(c.right); break
+    }
+  }
+  constraints.forEach(collect_ev_c)
+
+  // Build coarsest distinguishing partition (buckets) per clique.
+  type CliqueInfo = {
+    letters: Letter[]
+    n_states: number
+    buckets: number[][]
+    local_state_to_bucket: number[]
+    orig_state_to_bucket: number[]
+    var_names: string[]
+  }
+  const n_orig = tt.n_states()
+  const clique_infos: CliqueInfo[] = tree.cliques.map((letters, ci) => {
+    const k = letters.length
+    const n_states = 1 << k
+    const evs = clique_events[ci]
+    const sig_map = new Map<string, number>()
+    const buckets: number[][] = []
+    const local_state_to_bucket: number[] = new Array<number>(n_states)
+    for (let s = 0; s < n_states; s++) {
+      const get_val = (l: Letter): boolean => {
+        const idx = letters.findIndex(x => letter_string(x) === letter_string(l))
+        return ((s >> (k - 1 - idx)) & 1) === 0
+      }
+      const sig = evs.map(ev => eval_sentence(get_val, ev) ? '1' : '0').join('')
+      let bi = sig_map.get(sig)
+      if (bi === undefined) {
+        bi = buckets.length
+        sig_map.set(sig, bi)
+        buckets.push([])
+      }
+      buckets[bi].push(s)
+      local_state_to_bucket[s] = bi
+    }
+    const orig_state_to_bucket: number[] = new Array<number>(n_orig)
+    for (let oi = 0; oi < n_orig; oi++) {
+      let local_s = 0
+      for (let bit = 0; bit < k; bit++) {
+        // Same convention as TruthTable: 0 bit = true, 1 bit = false.
+        if (!tt.letter_value_from_index(letters[bit], oi)) local_s |= (1 << (k - 1 - bit))
+      }
+      orig_state_to_bucket[oi] = local_state_to_bucket[local_s]
+    }
+    const var_names = buckets.map((_, bi) => `@b_${ci}_${bi}`)
+    return { letters, n_states, buckets, local_state_to_bucket, orig_state_to_bucket, var_names }
+  })
+
+  const sentence_to_buckets = (ci: number, s: Sentence): number[] => {
+    const info = clique_infos[ci]
+    const k = info.letters.length
+    const hit = new Set<number>()
+    for (let st = 0; st < info.n_states; st++) {
+      const get_val = (l: Letter): boolean => {
+        const idx = info.letters.findIndex(x => letter_string(x) === letter_string(l))
+        return ((st >> (k - 1 - idx)) & 1) === 0
+      }
+      if (eval_sentence(get_val, s)) hit.add(info.local_state_to_bucket[st])
+    }
+    return [...hit].sort((a, b) => a - b)
+  }
+
+  // Zero-state propagation from top-level asserted conjunctions only.
+  const zero_buckets = new Set<string>()
+  const positive_buckets = new Set<string>()
+  const all_bucket_vars: string[] = []
+  clique_infos.forEach(info => info.var_names.forEach(v => all_bucket_vars.push(v)))
+  if (regular) all_bucket_vars.forEach(v => positive_buckets.add(v))
+
+  const extract_top_level = (c: Constraint): Constraint[] =>
+    c.tag === 'conjunction' ? [...extract_top_level(c.left), ...extract_top_level(c.right)] : [c]
+  const top_level = constraints.flatMap(extract_top_level)
+
+  const mark_zero_one = (e: RealExpr, val: number) => {
+    if (e.tag === 'probability') {
+      const ci = find_clique(e.arg)
+      const bs = sentence_to_buckets(ci, e.arg)
+      if (val === 0) bs.forEach(bi => zero_buckets.add(clique_infos[ci].var_names[bi]))
+      if (val === 1) {
+        const hit = new Set(bs)
+        clique_infos[ci].var_names.forEach((v, bi) => { if (!hit.has(bi)) zero_buckets.add(v) })
+      }
+    } else if (e.tag === 'given_probability') {
+      const ci = find_clique({ tag: 'conjunction', left: e.arg, right: e.given })
+      if (val === 0) {
+        const bs = sentence_to_buckets(ci, { tag: 'conjunction', left: e.arg, right: e.given })
+        bs.forEach(bi => zero_buckets.add(clique_infos[ci].var_names[bi]))
+      } else if (val === 1) {
+        const bs = sentence_to_buckets(ci, { tag: 'conjunction', left: { tag: 'negation', sentence: e.arg }, right: e.given })
+        bs.forEach(bi => zero_buckets.add(clique_infos[ci].var_names[bi]))
+      }
+    }
+  }
+
+  for (const c of top_level) {
+    if (c.tag === 'equal') {
+      if (c.right.tag === 'literal' && (c.right.value === 0 || c.right.value === 1)) mark_zero_one(c.left, c.right.value)
+      if (c.left.tag === 'literal' && (c.left.value === 0 || c.left.value === 1)) mark_zero_one(c.right, c.left.value)
+    } else if (c.tag === 'less_than_or_equal') {
+      if (c.right.tag === 'literal' && c.right.value === 0) mark_zero_one(c.left, 0)
+      if (c.left.tag === 'literal' && c.left.value === 1) mark_zero_one(c.right, 1)
+    } else if (c.tag === 'greater_than_or_equal') {
+      if (c.right.tag === 'literal' && c.right.value === 1) mark_zero_one(c.left, 1)
+      if (c.left.tag === 'literal' && c.left.value === 0) mark_zero_one(c.right, 0)
+    } else if (c.tag === 'greater_than') {
+      if (c.right.tag === 'literal' && c.right.value === 0 && c.left.tag === 'probability') {
+        const ci = find_clique(c.left.arg)
+        const bs = sentence_to_buckets(ci, c.left.arg)
+        if (bs.length === 1) positive_buckets.add(clique_infos[ci].var_names[bs[0]])
+      }
+    } else if (c.tag === 'less_than') {
+      if (c.left.tag === 'literal' && c.left.value === 0 && c.right.tag === 'probability') {
+        const ci = find_clique(c.right.arg)
+        const bs = sentence_to_buckets(ci, c.right.arg)
+        if (bs.length === 1) positive_buckets.add(clique_infos[ci].var_names[bs[0]])
+      }
+    }
+  }
+
+  // Propagate forced zeros across junction-tree separators.
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const e of tree.edges) {
+      const m = e.sep.length
+      for (let mask = 0; mask < (1 << m); mask++) {
+        let sep_sent: Sentence = { tag: 'value', value: true }
+        for (let bit = 0; bit < m; bit++) {
+          const lit_s: Sentence = ((mask >> (m - 1 - bit)) & 1) === 0 ? e.sep[bit] : { tag: 'negation', sentence: e.sep[bit] }
+          sep_sent = bit === 0 ? lit_s : { tag: 'conjunction', left: sep_sent, right: lit_s }
+        }
+        const ba = sentence_to_buckets(e.a, sep_sent).map(bi => clique_infos[e.a].var_names[bi])
+        const bb = sentence_to_buckets(e.b, sep_sent).map(bi => clique_infos[e.b].var_names[bi])
+        if (ba.every(v => zero_buckets.has(v))) {
+          for (const v of bb) if (!zero_buckets.has(v)) { zero_buckets.add(v); changed = true }
+        }
+        if (bb.every(v => zero_buckets.has(v))) {
+          for (const v of ba) if (!zero_buckets.has(v)) { zero_buckets.add(v); changed = true }
+        }
+      }
+    }
+  }
+
+  let instant_unsat = false
+  for (const v of zero_buckets) {
+    if (positive_buckets.has(v)) instant_unsat = true
+  }
+  for (const info of clique_infos) {
+    if (info.var_names.every(v => zero_buckets.has(v))) instant_unsat = true
+  }
+
+  const active_vars = all_bucket_vars.filter(v => !zero_buckets.has(v))
+  const is_state_var = (id: string) => id.startsWith('@b_')
+
+  const sum_vars = (vars: string[]): RealExpr => {
+    const live = vars.filter(v => !zero_buckets.has(v))
+    if (live.length === 0) return lit_num(0)
+    return live.map<RealExpr>(v => ({ tag: 'variable', id: v })).reduce((a, b) => ({ tag: 'plus', left: a, right: b }))
+  }
+
+  const trans_real = (e: RealExpr, collapse_full_clique: boolean): RealExpr => {
+    switch (e.tag) {
+      case 'literal': case 'variable': return e
+      case 'probability': {
+        const ci = find_clique(e.arg)
+        const bs = sentence_to_buckets(ci, e.arg)
+        const vars = bs.map(bi => clique_infos[ci].var_names[bi])
+        if (collapse_full_clique) {
+          const live_in_clique = clique_infos[ci].var_names.filter(v => !zero_buckets.has(v))
+          const hit = new Set(vars)
+          if (live_in_clique.length > 0 && live_in_clique.every(v => hit.has(v))) return lit_num(1)
+        }
+        return sum_vars(vars)
+      }
+      case 'given_probability': {
+        const ci = find_clique({ tag: 'conjunction', left: e.arg, right: e.given })
+        const num_vars = sentence_to_buckets(ci, { tag: 'conjunction', left: e.arg, right: e.given }).map(bi => clique_infos[ci].var_names[bi])
+        const den_vars = sentence_to_buckets(ci, e.given).map(bi => clique_infos[ci].var_names[bi])
+        return { tag: 'divide', numerator: sum_vars(num_vars), denominator: sum_vars(den_vars) }
+      }
+      case 'negative': return { tag: 'negative', expr: trans_real(e.expr, collapse_full_clique) }
+      case 'plus': case 'minus': case 'multiply':
+        return { tag: e.tag, left: trans_real(e.left, collapse_full_clique), right: trans_real(e.right, collapse_full_clique) }
+      case 'divide': return { tag: 'divide', numerator: trans_real(e.numerator, collapse_full_clique), denominator: trans_real(e.denominator, collapse_full_clique) }
+      case 'power': return { tag: 'power', base: trans_real(e.base, collapse_full_clique), exponent: trans_real(e.exponent, collapse_full_clique) }
+      default: return e
+    }
+  }
+
+  const guarded_orig = constraints.map(guard_div0_conditions_in_constraint)
+  const translated_cs = guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, true)), e => simplify_real(e, positive_buckets)))
+  const cleared_cs = translated_cs.map(c => map_constraint(clear_fractions(c, is_state_var), e => simplify_real(e, positive_buckets)))
+
+  // Separator consistency equalities and lift metadata.
+  const sep_eqs: Constraint[] = []
+  const lift_separators: Array<{ clique_a: number, state_to_sep_id: number[], sep_buckets: number[][] }> = []
+  for (const e of tree.edges) {
+    const m = e.sep.length
+    const n_sep = 1 << m
+    const sep_buckets: number[][] = []
+    for (let mask = 0; mask < n_sep; mask++) {
+      let sep_sent: Sentence = { tag: 'value', value: true }
+      for (let bit = 0; bit < m; bit++) {
+        const lit_s: Sentence = ((mask >> (m - 1 - bit)) & 1) === 0 ? e.sep[bit] : { tag: 'negation', sentence: e.sep[bit] }
+        sep_sent = bit === 0 ? lit_s : { tag: 'conjunction', left: sep_sent, right: lit_s }
+      }
+      const ba_idx = sentence_to_buckets(e.a, sep_sent)
+      sep_buckets.push(ba_idx)
+      if (mask < n_sep - 1) {
+        const va = ba_idx.map(bi => clique_infos[e.a].var_names[bi])
+        const vb = sentence_to_buckets(e.b, sep_sent).map(bi => clique_infos[e.b].var_names[bi])
+        sep_eqs.push({ tag: 'equal', left: sum_vars(va), right: sum_vars(vb) })
+      }
+    }
+    const state_to_sep_id: number[] = new Array<number>(n_orig)
+    for (let oi = 0; oi < n_orig; oi++) {
+      let sid = 0
+      for (let bit = 0; bit < m; bit++) {
+        if (!tt.letter_value_from_index(e.sep[bit], oi)) sid |= (1 << (m - 1 - bit))
+      }
+      state_to_sep_id[oi] = sid
+    }
+    lift_separators.push({ clique_a: e.a, state_to_sep_id, sep_buckets })
+  }
+
+  const emit_c = (c: Constraint): string => s_to_string(constraint_to_smtlib(c), false).split(real_variable_id('@')).join('')
+
+  // Eliminate the last active variable in each clique via 1 - sum(others).
+  const subst = new Map<string, RealExpr>()
+  const kept_vars: string[] = []
+  const axiom_cs: Constraint[] = []
+  const lift_cliques_std: Array<{ state_to_bucket: number[], bucket_sizes: number[], bucket_exprs: ReducedBucketExpr[] }> = []
+
+  for (const info of clique_infos) {
+    const live = info.var_names.filter(v => !zero_buckets.has(v))
+    const elim = live.length > 0 ? live[live.length - 1] : undefined
+    const others = live.slice(0, -1)
+    if (elim !== undefined) {
+      const redef: RealExpr = others.length === 0 ? lit_num(1) : { tag: 'minus', left: lit_num(1), right: sum_vars(others) }
+      subst.set(elim, redef)
+      for (const v of others) {
+        kept_vars.push(v)
+        axiom_cs.push({ tag: regular ? 'greater_than' : 'greater_than_or_equal', left: { tag: 'variable', id: v }, right: lit_num(0) })
+      }
+      axiom_cs.push({ tag: regular ? 'greater_than' : 'greater_than_or_equal', left: redef, right: lit_num(0) })
+    }
+    const bucket_exprs: ReducedBucketExpr[] = info.var_names.map(v => {
+      if (zero_buckets.has(v)) return { kind: 'zero' }
+      if (v === elim) return others.length === 0 ? { kind: 'one' } : { kind: 'elim', others: others.map(o => o.slice(1)) }
+      return { kind: 'var', name: v.slice(1) }
+    })
+    lift_cliques_std.push({
+      state_to_bucket: info.orig_state_to_bucket,
+      bucket_sizes: info.buckets.map(b => b.length),
+      bucket_exprs,
+    })
+  }
+
+  const apply_subst = (e: RealExpr): RealExpr => {
+    if (e.tag === 'variable' && subst.has(e.id)) return subst.get(e.id)!
+    switch (e.tag) {
+      case 'negative': return { tag: 'negative', expr: apply_subst(e.expr) }
+      case 'plus': case 'minus': case 'multiply': return { tag: e.tag, left: apply_subst(e.left), right: apply_subst(e.right) }
+      case 'divide': return { tag: 'divide', numerator: apply_subst(e.numerator), denominator: apply_subst(e.denominator) }
+      case 'power': return { tag: 'power', base: apply_subst(e.base), exponent: apply_subst(e.exponent) }
+      default: return e
+    }
+  }
+
+  const build_smt = (logic: string, cs: Constraint[]): string => {
+    const lines: string[] = [`(set-logic ${logic})`]
+    for (const id of tt.variables.real) lines.push(`(declare-const ${real_variable_id(id)} Real)`)
+    for (const v of kept_vars) lines.push(`(declare-const ${v.slice(1)} Real)`)
+    for (const ax of axiom_cs) lines.push(`(assert ${emit_c(ax)})`)
+    for (const eq of sep_eqs) lines.push(`(assert ${emit_c(map_constraint(eq, e => simplify_real(apply_subst(e), positive_buckets)))})`)
+    for (const c of cs) lines.push(`(assert ${emit_c(map_constraint(c, e => simplify_real(apply_subst(e), positive_buckets)))})`)
+    return lines.join('\n')
+  }
+
+  const is_linear = cleared_cs.every(constraint_is_linear) && sep_eqs.every(constraint_is_linear)
+  const smt_base = build_smt('QF_NRA', translated_cs)
+  const smt_cleared = build_smt('QF_NRA', cleared_cs)
+  const smt_linear = is_linear ? build_smt('QF_LRA', cleared_cs) : undefined
+  const lift_standard: ModelLift = {
+    kind: 'reduced',
+    cliques: lift_cliques_std,
+    projective: false,
+    separators: lift_separators,
+  }
+
+  // Strictly homogeneous single-clique projective scaling (fixes one positive bucket to 1).
+  let smt_proj: string | undefined
+  let lift_proj: ModelLift | undefined
+  if (clique_infos.length === 1 && active_vars.length > 1) {
+    const h_cs = guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, false)), e => simplify_real(e, positive_buckets)))
+    const h_cleared = h_cs.map(c => map_constraint(clear_fractions(c, is_state_var), e => simplify_real(e, positive_buckets)))
+    const pos_live = active_vars.find(v => positive_buckets.has(v))
+    if (pos_live !== undefined && h_cleared.every(c => constraint_is_homogeneous(c, is_state_var))) {
+      const lines: string[] = ['(set-logic QF_NRA)']
+      for (const id of tt.variables.real) lines.push(`(declare-const ${real_variable_id(id)} Real)`)
+      for (const v of active_vars) {
+        if (v !== pos_live) lines.push(`(declare-const ${v.slice(1)} Real)`)
+      }
+      for (const v of active_vars) {
+        if (v !== pos_live) {
+          lines.push(`(assert ${emit_c({ tag: regular ? 'greater_than' : 'greater_than_or_equal', left: { tag: 'variable', id: v }, right: lit_num(0) })})`)
+        }
+      }
+      const sub_one = (e: RealExpr): RealExpr => {
+        if (e.tag === 'variable' && e.id === pos_live) return lit_num(1)
+        switch (e.tag) {
+          case 'negative': return { tag: 'negative', expr: sub_one(e.expr) }
+          case 'plus': case 'minus': case 'multiply': return { tag: e.tag, left: sub_one(e.left), right: sub_one(e.right) }
+          case 'divide': return { tag: 'divide', numerator: sub_one(e.numerator), denominator: sub_one(e.denominator) }
+          case 'power': return { tag: 'power', base: sub_one(e.base), exponent: sub_one(e.exponent) }
+          default: return e
+        }
+      }
+      for (const c of h_cleared) lines.push(`(assert ${emit_c(map_constraint(c, e => simplify_real(sub_one(e), positive_buckets)))})`)
+      smt_proj = lines.join('\n')
+      const info = clique_infos[0]
+      lift_proj = {
+        kind: 'reduced',
+        cliques: [{
+          state_to_bucket: info.orig_state_to_bucket,
+          bucket_sizes: info.buckets.map(b => b.length),
+          bucket_exprs: info.var_names.map(v =>
+            zero_buckets.has(v) ? { kind: 'zero' }
+              : v === pos_live ? { kind: 'one' }
+                : { kind: 'var', name: v.slice(1) }
+          ),
+        }],
+        projective: true,
+        separators: [],
+      }
+    }
+  }
+
+  return {
+    clique_count: tree.cliques.length,
+    bucket_count: all_bucket_vars.length,
+    active_count: active_vars.length,
+    original_states: n_orig,
+    zeroed_count: zero_buckets.size,
+    instant_unsat,
+    is_linear,
+    smt_base,
+    smt_cleared,
+    smt_linear,
+    lift_standard,
+    smt_proj,
+    lift_proj,
+  }
+}
+
+// Generalized projective encoding for a single regular clique with conditional probabilities:
+// Pr(E) -> sum(E) / sum(all), Pr(A|B) -> sum(A&B) / sum(B), fixing u_0 = 1.
+const build_gen_proj = (tt: TruthTable, constraints: Constraint[], regular: boolean): { smtlib: string, lift: ModelLift } | undefined => {
+  if (!regular) return undefined
+  const n = tt.n_states()
+  if (n <= 2 || n > 32) return undefined
+  let has_given = false
+  const scan_r = (e: RealExpr) => {
+    if (e.tag === 'given_probability') has_given = true
+    else if (e.tag === 'negative') scan_r(e.expr)
+    else if (e.tag === 'power') scan_r(e.base)
+    else if (e.tag === 'divide') { scan_r(e.numerator); scan_r(e.denominator) }
+    else if (e.tag === 'plus' || e.tag === 'minus' || e.tag === 'multiply') { scan_r(e.left); scan_r(e.right) }
+  }
+  const scan_c = (c: Constraint) => {
+    if (c.tag === 'negation') scan_c(c.constraint)
+    else if (c.tag === 'conjunction' || c.tag === 'disjunction' || c.tag === 'conditional' || c.tag === 'biconditional') { scan_c(c.left); scan_c(c.right) }
+    else { scan_r(c.left); scan_r(c.right) }
+  }
+  constraints.forEach(scan_c)
+  if (!has_given) return undefined
+
+  const all_indices = Array.from({ length: n }, (_, i) => i)
+  const var_for = (i: number): RealExpr => i === 0 ? lit_num(1) : { tag: 'variable', id: `@u_${i}` }
+  const sum_idx = (idxs: number[]): RealExpr => idxs.length === 0 ? lit_num(0) : idxs.map(var_for).reduce((a, b) => ({ tag: 'plus', left: a, right: b }))
+  const S: RealExpr = sum_idx(all_indices)
+  const trans_r = (e: RealExpr): RealExpr => {
+    switch (e.tag) {
+      case 'literal': case 'variable': return e
+      case 'probability': {
+        const d = tt.compute_dnf(e.arg)
+        if (d.length === n) return lit_num(1)
+        if (d.length === 0) return lit_num(0)
+        return { tag: 'divide', numerator: sum_idx(d), denominator: S }
+      }
+      case 'given_probability': {
+        const num = tt.compute_dnf({ tag: 'conjunction', left: e.arg, right: e.given })
+        const den = tt.compute_dnf(e.given)
+        return { tag: 'divide', numerator: sum_idx(num), denominator: sum_idx(den) }
+      }
+      case 'negative': return { tag: 'negative', expr: trans_r(e.expr) }
+      case 'plus': case 'minus': case 'multiply': return { tag: e.tag, left: trans_r(e.left), right: trans_r(e.right) }
+      case 'divide': return { tag: 'divide', numerator: trans_r(e.numerator), denominator: trans_r(e.denominator) }
+      case 'power': return { tag: 'power', base: trans_r(e.base), exponent: trans_r(e.exponent) }
+      default: return e
+    }
+  }
+  const guarded = constraints.map(guard_div0_conditions_in_constraint).map(c => map_constraint(c, trans_r))
+  const emit = (c: Constraint) => s_to_string(constraint_to_smtlib(c), false).split(real_variable_id('@')).join('')
+  const lines = ['(set-logic QF_NRA)']
+  for (const id of tt.variables.real) lines.push(`(declare-const ${real_variable_id(id)} Real)`)
+  for (let i = 1; i < n; i++) lines.push(`(declare-const u_${i} Real)`)
+  for (let i = 1; i < n; i++) lines.push(`(assert (> u_${i} 0))`)
+  for (const c of guarded) lines.push(`(assert ${emit(c)})`)
+  const lift: ModelLift = {
+    kind: 'reduced',
+    cliques: [{
+      state_to_bucket: all_indices,
+      bucket_sizes: all_indices.map(() => 1),
+      bucket_exprs: all_indices.map(i => i === 0 ? { kind: 'one' } : { kind: 'var', name: `u_${i}` }),
+    }],
+    projective: true,
+    separators: [],
+  }
+  return { smtlib: lines.join('\n'), lift }
+}
+
+const build_states_smt = (tt: TruthTable, constraints: Constraint[], regular: boolean): string => {
+  const translated = translate(tt, constraints)
+  const elim = tt.n_states() - 1
+  const enriched = enrich_constraints(tt, elim, regular, translated)
+  const [, eliminated] = eliminate_state_variable_index(tt.n_states(), elim, enriched)
+  return constraints_to_smtlib_lines(tt, elim, eliminated).map(s => s_to_string(s, false)).join('\n')
+}
+
+/**
+ * Builds the complete exact solver plan for a problem: structural reductions,
+ * pure linear fast path, projective encodings, term-coordinate portfolio, and
+ * sound one-sided monotonicity shortcuts, plus the fallback input.
+ */
+export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], regular: boolean, states_smtlib: string): SolverPlan => {
+  if (tt.n_letters() === 0) {
+    return { instant_unsat: false, attempts: [], fallback_smtlib: states_smtlib, fallback_lift: { kind: 'direct' } }
+  }
+
+  let red: ReducedEncoding | undefined
+  try {
+    red = build_reduced(tt, constraints, regular)
+  } catch (error) {
+    console.error('Unable to build reduced solver input', error)
+    red = undefined
+  }
+
+  if (red?.instant_unsat) {
+    return { instant_unsat: true, attempts: [], fallback_smtlib: states_smtlib, fallback_lift: { kind: 'direct' } }
+  }
+
+  // 1. Pure linear fast path (QF_LRA): exact and complete with full budget.
+  if (red?.is_linear && red.smt_linear !== undefined) {
+    return {
+      instant_unsat: false,
+      attempts: [{
+        smtlib: red.smt_linear,
+        strategy: { tactic: 'qflra' },
+        ms: 1000,
+        accept: 'both',
+        lift: red.lift_standard,
+        full_budget: true,
+      }],
+      fallback_smtlib: red.smt_cleared,
+      fallback_lift: red.lift_standard,
+    }
+  }
+
+  const attempts: PlannedAttempt[] = []
+  const structural_shrink = red !== undefined && (red.clique_count > 1 || red.bucket_count < red.original_states)
+  const shrank = red !== undefined && red.active_count < red.original_states
+
+  const try_solver_input = (reg: boolean, kind: SolverInputKind): string | undefined => {
+    try {
+      return solver_input(tt, constraints, reg, kind)
+    } catch (error) {
+      console.error(`Unable to build the ${kind} solver input`, error)
+      return undefined
+    }
+  }
+
+  // 2. Structural shrinkage (clique decomposition or coarsest partition): reduced encodings first.
+  if (red !== undefined && structural_shrink) {
+    if (red.smt_proj !== undefined && red.lift_proj !== undefined) {
+      attempts.push({ smtlib: red.smt_proj, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 120, lift: red.lift_proj })
+    }
+    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'default' }, ms: 200, lift: red.lift_standard })
+    attempts.push({ smtlib: red.smt_base, strategy: { tactic: 'default' }, ms: 150, lift: red.lift_standard })
+    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'pre-nlsat', params: { lws: false } }, ms: 250, lift: red.lift_standard })
+    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 250, lift: red.lift_standard })
+  } else if (red?.smt_proj !== undefined && red.lift_proj !== undefined) {
+    // Strictly homogeneous single-clique problem (e.g. Wason KO, Simpson s/l bounds).
+    attempts.push({ smtlib: red.smt_proj, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 100, lift: red.lift_proj })
+  }
+
+  // 3. Fast term-coordinate slices.
+  const terms = try_solver_input(regular, 'terms')
+  const terms_cleared = try_solver_input(regular, 'terms_cleared')
+  if (terms !== undefined) {
+    attempts.push({ smtlib: terms, strategy: { tactic: 'default' }, ms: 200 })
+    attempts.push({ smtlib: terms, strategy: { tactic: 'qfnra-nlsat', params: { reorder: false } }, ms: 200 })
+    attempts.push({ smtlib: terms, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 250 })
+  }
+
+  // Zero-only shrinkage (e.g. Wason theorems where Pr(B | H & R) = 1 zeroes one state).
+  if (red !== undefined && !structural_shrink && shrank) {
+    attempts.push({ smtlib: red.smt_base, strategy: { tactic: 'default' }, ms: 150, lift: red.lift_standard })
+    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 300, lift: red.lift_standard })
+  }
+
+  // 4. Generalized projective scaling for conditional-heavy Regular problems.
+  if (!shrank && red?.smt_proj === undefined) {
+    const gen_proj = build_gen_proj(tt, constraints, regular)
+    if (gen_proj !== undefined) {
+      attempts.push({ smtlib: gen_proj.smtlib, strategy: { tactic: 'default' }, ms: 150, lift: gen_proj.lift })
+    }
+  }
+
+  // 5. Raw states/vos1 + sound one-sided monotonicity shortcuts.
+  //    - When regular=true: a non-regular attempt is accepted ONLY on UNSAT.
+  //    - When regular=false: a regular attempt is accepted ONLY on SAT.
+  attempts.push({ smtlib: states_smtlib, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 200 })
+  if (regular) {
+    const non_reg_states = build_states_smt(tt, constraints, false)
+    attempts.push({ smtlib: non_reg_states, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 200, accept: 'unsat-only' })
+  } else {
+    const reg_terms = try_solver_input(true, 'terms')
+    if (reg_terms !== undefined) {
+      attempts.push({ smtlib: reg_terms, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 250, accept: 'sat-only' })
+    }
+  }
+
+  // 6. Complementary raw vos2, smt, and terms_cleared slices.
+  if (terms !== undefined) {
+    attempts.push({ smtlib: terms, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 800 })
+    attempts.push({ smtlib: terms, strategy: { tactic: 'smt' }, ms: 250 })
+  }
+  if (terms_cleared !== undefined) {
+    attempts.push({ smtlib: terms_cleared, strategy: { tactic: 'default' }, ms: 500 })
+  }
+
+  // 7. Longer slices for genuinely hard problems.
+  if (red !== undefined && structural_shrink) {
+    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'default' }, ms: 2000, lift: red.lift_standard })
+  }
+  attempts.push({ smtlib: states_smtlib, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 2000 })
+  if (terms_cleared !== undefined) {
+    attempts.push({ smtlib: terms_cleared, strategy: { tactic: 'default' }, ms: 2000 })
+  }
+
+  return {
+    instant_unsat: false,
+    attempts,
+    fallback_smtlib: red !== undefined && structural_shrink ? red.smt_cleared : states_smtlib,
+    fallback_lift: red !== undefined && structural_shrink ? red.lift_standard : { kind: 'direct' },
+  }
 }

@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PrSAT 3.0 — An Open Source Web-Based Tool for Probability Calculus</title>
+    <title>PrSAT 3.1 — An Open Source Web-Based Tool for Probability Calculus</title>
     <meta name="description" content="PrSAT is an open source web-based tool for testing the satisfiability of arbitrary sets of statements in the probability calculus. Try it directly in your browser — no installation required.">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -300,7 +300,7 @@
 </head>
 <body>
     <header>
-        <h1>PrSAT <span class="version">3.0</span></h1>
+        <h1>PrSAT <span class="version">3.1</span></h1>
         <p class="subtitle">An Open Source, User-Friendly<br>Decision Procedure for Probability Calculus</p>
         <p class="aka">(<em>a.k.a.</em>, The Probability Table Generator)</p>
         <p class="author">Koissi Adjorlolo and  <a href="http://fitelson.org">Branden Fitelson</a></p>
@@ -310,6 +310,7 @@
     <nav>
         <ul>
             <li><a href="#about">About</a></li>
+            <li><a href="#whats-new">What's New</a></li>
             <li><a href="#try-it">Try It</a></li>
             <li><a href="#syntax">Syntax</a></li>
             <li><a href="#results">Results</a></li>
@@ -324,15 +325,66 @@
         <section id="about">
             <h2>What is PrSAT?</h2>
             <p>
-                <strong>PrSAT 3.0</strong> is an open source web-based tool for testing the 
+                <strong>PrSAT 3.1</strong> is an open source web-based tool for testing the 
                 satisfiability of arbitrary sets of statements in the probability calculus. Given a set 
                 of probabilistic constraints, PrSAT determines whether they can be simultaneously satisfied 
                 and, iff so, returns a probability model witnessing satisfiability.
             </p>
             <p>
-                The new version of PrSAT requires only a web browser — no installation 
+                PrSAT requires only a web browser — no installation 
                 or software licenses required. Just enter your constraints and click "Find Model".
             </p>
+        </section>
+
+        <section id="whats-new">
+            <h2>What's New in PrSAT 3.1</h2>
+            <p>
+                <strong>PrSAT 3.1</strong> (December 2026) introduces an exact algebraic preprocessing and
+                multi-strategy solving pipeline on top of <strong>Z3 5.5.0</strong> (WebAssembly) — discovered
+                and implemented with <strong>Gemini 4 Neon</strong> — while keeping
+                PrSAT a 100% exact decision procedure: no numerical approximations, and Regularity
+                (strictly positive state probabilities) is always enforced whenever selected.
+            </p>
+            <ul>
+                <li>
+                    <strong>Clique (junction-tree) decomposition:</strong> When probability terms cluster into
+                    disjoint or tree-structured groups of sentence letters (for example, comparing confirmation
+                    measures across multiple argument pairs, or conditional chains), PrSAT solves over the much
+                    smaller marginal clusters and reconstructs the exact joint probability table (reducing
+                    64- and 256-state problems to 10–28 variables).
+                </li>
+                <li>
+                    <strong>Coarsest distinguishing partition:</strong> Atomic states that have identical truth-values
+                    on every event occurring in the constraints are merged before solving and split evenly afterward,
+                    preserving both exactness and Regularity.
+                </li>
+                <li>
+                    <strong>Zero-state propagation &amp; constant folding:</strong> Top-level constraints that force
+                    zero-probability states (such as <code>Pr(B | H &amp; R) = 1</code> or <code>Pr(E) = 0</code>)
+                    eliminate those states up front and simplify dependent expressions before calling Z3.
+                </li>
+                <li>
+                    <strong>Linear fast path (<code>QF_LRA</code>):</strong> Purely linear constraint sets (including
+                    conditional-probability equalities and inequalities with constant bounds) are routed directly to
+                    Z3's exact linear simplex solver instead of nonlinear arithmetic.
+                </li>
+                <li>
+                    <strong>Projective scaling:</strong> Homogeneous problems with a known-positive state fix that
+                    state to <code>1</code> (dropping the dense sum-to-one substitution) and normalize the model
+                    afterward.
+                </li>
+                <li>
+                    <strong>Multi-strategy exact portfolio:</strong> Combines probability-term coordinate bases,
+                    fraction clearing, preprocessed Z3 5.5.0 <code>nlsat</code> variable-ordering tactics, and sound
+                    one-sided Regularity monotonicity checks (a non-regular check is accepted only if it proves UNSAT;
+                    a regular check is accepted only if it finds a SAT model).
+                </li>
+                <li>
+                    <strong>Faster page loads:</strong> The Z3 WebAssembly engine (~39 MB uncompressed) is now
+                    compressed in transit (~9 MB on first visit) and cached under a content hash so repeat visits
+                    load immediately without re-downloading it.
+                </li>
+            </ul>
         </section>
         
         <section id="try-it">
@@ -346,7 +398,7 @@
             </p>
             <div class="launch-section">
                 <a href="https://fitelson.org/PrSAT/dist/" target="_blank" class="launch-btn">
-                    🌐 Launch PrSAT 3.0
+                    🌐 Launch PrSAT 3.1
                 </a>
             </div>
         </section>
@@ -513,7 +565,7 @@
         <section id="source-code">
             <h2>Source Code</h2>
             <p>
-                The PrSAT 3.0 source code is available on GitHub:
+                The PrSAT 3.1 source code is available on GitHub:
             </p>
             <p style="margin-left: 1.5rem;">
                 <a href="https://github.com/fitelson/PrSAT">github.com/fitelson/PrSAT</a>
@@ -550,7 +602,7 @@
     
     <footer>
         <p>
-            PrSAT 3.0 &copy; 2026 <a href="http://fitelson.org">Branden Fitelson</a> and Koissi Adjorlolo
+            PrSAT 3.1 &copy; 2026 <a href="http://fitelson.org">Branden Fitelson</a> and Koissi Adjorlolo
         </p>
     </footer>
 </body>

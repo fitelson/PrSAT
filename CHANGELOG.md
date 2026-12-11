@@ -1,8 +1,27 @@
-# PrSAT 3.0 Changelog
+# PrSAT 3.1 Changelog
 
 > **Note:** This is a local build for deployment to fitelson.org.
 
-## Unreleased (branch z3-input-optimization)
+## PrSAT 3.1 (2026-12-10)
+
+> Discovered and implemented with **Gemini 4 Neon**.
+
+### Exact structural reductions & solver optimizations (`src/solver_inputs.ts`, `src/z3_integration.ts`)
+- **Junction-tree (chordal clique) decomposition:** Partitions sentence letters via min-fill triangulation of their co-occurrence graph across `Pr(...)` / `Pr(... | ...)` terms and solves over the smaller marginal cliques with separator consistency equations. Multi-pair confirmation comparisons (64–256 states) and conditional chains drop to 8–28 variables and solve in milliseconds.
+- **Coarsest distinguishing partition:** Merges truth-table states within each clique that agree on every event and separator letter in the query, splitting bucket probabilities evenly when lifting back to all $2^N$ states (preserving Regularity $a_i > 0$).
+- **Top-level zero-state propagation & sound constant folding:** Extracts forced zero states from top-level conjuncts (`Pr(E) = 0`, `Pr(E) = 1`, `Pr(A | B) = 0`, `Pr(A | B) = 1`), returns instant UNSAT if a forced-zero bucket is known positive (e.g. under Regular), and folds `0/d` and `d/d` only when `d` is proven strictly positive.
+- **Linear fast path (`QF_LRA`):** Routes syntactically linear cleared constraint sets directly to Z3's exact linear simplex solver with the full time budget.
+- **Projective scaling:** On homogeneous single-clique problems with a known-positive state (plus a generalized projective variant for conditional-heavy Regular problems), fixes one positive state to `1` and normalizes after SAT.
+- **Upgraded Z3 5.5.0 portfolio & exact model lifting:** Adds preprocessed `AndThen('simplify', 'propagate-values', 'solve-eqs', With('qfnra-nlsat', ...))` tactics (cached per context) and sound one-sided Regularity monotonicity shortcuts (under Regular, non-regular is accepted only on UNSAT; under non-Regular, regular is accepted only on SAT). Lifted models support exact `BigInt` rationals, exact algebraic `root-obj` irrationals, free real variables, and cross-clique model evaluation.
+- **Benchmarks (Z3 5.5.0 WASM):** 102-case `probability_table_generator_inputs.txt` suite drops from 25.1 s to 8.75 s (max 1.29 s); 60-case held-out suite drops from 5.03 s to 0.99 s across the 58 solvable cases; a 25-problem hard challenge suite jumps from 17/25 (135.8 s) to 23/25 (5.76 s across all 23 solvable problems), with 0 verdict disagreements across all 187 cases plus a 200-problem randomized soundness cross-check.
+
+### Faster page loading (`vite.config.ts`, `public/.htaccess`, `src/z3_integration.ts`)
+- Content-hashed Z3 engine URLs (`z3-built.js?v=<hash>` and `z3-built.wasm?v=<hash>`) with Apache `DEFLATE` compression on `application/wasm` (~39 MB $\to$ ~9 MB on first visit) and 1-year immutable caching (0 MB on repeat visits).
+
+### Version & webpage update
+- Bumped the public classical app and webpage (`webpage/index.html`) from PrSAT 3.0 to **PrSAT 3.1**, with a new "What's New in PrSAT 3.1" section explaining the optimizations.
+
+## 2026-12-05 (PrSAT 3.0 solver portfolio)
 
 - Before the usual solver input, a solve now tries a few exact
   reformulations for a short time each (`src/solver_inputs.ts`): the

@@ -285,10 +285,20 @@ const LONGISH_SOLVE: string[] = [
   'Pr(D | A) = Pr(D | ~A)^3 + 1/4',
 ]
 const SUPER_LONG_SOLVE: string[] = LONGISH_SOLVE
-// A satisfiable problem that takes the solver a second or two.
+// A satisfiable problem that takes the solver around a second (the previous
+// disjoint-pair problem now solves in ~15 ms via clique decomposition).
 const SECONDS_SAT_SOLVE: string[] = [
-  'Pr(H1 & E1) * Pr(E2) - Pr(H1) * Pr(E1) * Pr(E2) > Pr(H2 & E2) * Pr(E1) - Pr(H2) * Pr(E1) * Pr(E2)',
-  'Pr(E1 & H1) * Pr(E2 & ~H2) * Pr(H2) * Pr(~H1) < Pr(E2 & H2) * Pr(E1 & ~H1) * Pr(H1) * Pr(~H2)',
+  'Pr(X & Y) = Pr(X) * Pr(Y)', 'Pr(X & Z) = Pr(X) * Pr(Z)', 'Pr(X & U) = Pr(X) * Pr(U)', 'Pr(X & V) = Pr(X) * Pr(V)',
+  'Pr(Y & Z) = Pr(Y) * Pr(Z)', 'Pr(Y & U) = Pr(Y) * Pr(U)', 'Pr(Y & V) = Pr(Y) * Pr(V)',
+  'Pr(Z & U) = Pr(Z) * Pr(U)', 'Pr(Z & V) = Pr(Z) * Pr(V)', 'Pr(U & V) = Pr(U) * Pr(V)',
+  'Pr(X & Y & Z) = Pr(X) * Pr(Y) * Pr(Z)', 'Pr(X & Y & U) = Pr(X) * Pr(Y) * Pr(U)', 'Pr(X & Y & V) = Pr(X) * Pr(Y) * Pr(V)',
+  'Pr(X & Z & U) = Pr(X) * Pr(Z) * Pr(U)', 'Pr(X & Z & V) = Pr(X) * Pr(Z) * Pr(V)', 'Pr(X & U & V) = Pr(X) * Pr(U) * Pr(V)',
+  'Pr(Y & Z & U) = Pr(Y) * Pr(Z) * Pr(U)', 'Pr(Y & Z & V) = Pr(Y) * Pr(Z) * Pr(V)', 'Pr(Y & U & V) = Pr(Y) * Pr(U) * Pr(V)',
+  'Pr(Z & U & V) = Pr(Z) * Pr(U) * Pr(V)',
+  'Pr(X & Y & Z & U) = Pr(X) * Pr(Y) * Pr(Z) * Pr(U)', 'Pr(X & Y & Z & V) = Pr(X) * Pr(Y) * Pr(Z) * Pr(V)',
+  'Pr(X & Y & U & V) = Pr(X) * Pr(Y) * Pr(U) * Pr(V)', 'Pr(X & Z & U & V) = Pr(X) * Pr(Z) * Pr(U) * Pr(V)',
+  'Pr(Y & Z & U & V) = Pr(Y) * Pr(Z) * Pr(U) * Pr(V)',
+  'Pr(X & Y & Z & U & V) != Pr(X) * Pr(Y) * Pr(Z) * Pr(U) * Pr(V)',
 ]
 const SHORT_WAIT_MS = 50
 

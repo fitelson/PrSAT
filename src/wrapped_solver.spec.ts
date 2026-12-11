@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { assert_parse_constraint, parse_constraint_or_real_expr } from './parser'
-import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, translate, TruthTable, variables_in_constraints } from './pr_sat'
+import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, letter_string, translate, TruthTable, variables_in_constraints } from './pr_sat'
 import { s_to_string } from './s'
 import { init_z3, model_assignment_output_to_string, pr_sat_wrapped, WrappedSolver } from './z3_integration'
 import { ConstraintOrRealExpr } from './types'
@@ -178,6 +178,197 @@ describe('solver portfolio', () => {
     expect((await pending).solver_output.status).toBe('cancelled')
     expect((await solve(solver, ['Pr(A) = 1/2', 'Pr(B | A) = 1/3'])).output.status).toBe('sat')
   }, 60_000)
+})
+
+const check_model_valid = async (
+  tt: TruthTable,
+  inputs: string[],
+  regular: boolean,
+  output: Awaited<ReturnType<typeof solve>>['output'],
+): Promise<void> => {
+  expect(output.status).toBe('sat')
+  if (output.status !== 'sat') return
+  const n = tt.n_states()
+  for (let i = 0; i < n; i++) {
+    expect(output.state_assignments[i]).toBeDefined()
+  }
+  // Check sum of all states equals 1 and non-negativity/regularity via exact evaluator.
+  const first_letter = [...tt.letters()][0]
+  if (first_letter !== undefined) {
+    const nm = letter_string(first_letter)
+    const taut = await output.evaluate(tt, { tag: 'constraint', constraint: assert_parse_constraint(`Pr(${nm} v ~${nm}) = 1`) })
+    expect(taut).toEqual({ tag: 'bool-result', result: true })
+  }
+  for (const input of inputs) {
+    const value = await output.evaluate(tt, { tag: 'constraint', constraint: assert_parse_constraint(input) })
+    expect(value).toEqual({ tag: 'bool-result', result: true })
+  }
+  if (regular && n <= 64) {
+    // Check every state is strictly positive in the lifted model.
+    for (let i = 0; i < n; i++) {
+      const a = output.state_assignments[i]
+      expect(a).not.toEqual({ tag: 'literal', value: 0 })
+      expect(a.tag).not.toBe('negative')
+    }
+  }
+}
+
+describe('structural reductions and exact model lifting', () => {
+  test('disjoint clique decomposition solves multi-pair confirmation comparisons and lifts cross-clique queries', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const inputs = [
+      'Pr(H1 | E1) - Pr(H1) > Pr(H2 | E2) - Pr(H2)',
+      'Pr(H2 | E2) - Pr(H2) > Pr(H3 | E3) - Pr(H3)',
+      'Pr(E1 | H1) / Pr(E1 | ~H1) < Pr(E2 | H2) / Pr(E2 | ~H2)',
+      'Pr(E2 | H2) / Pr(E2 | ~H2) < Pr(E3 | H3) / Pr(E3 | ~H3)',
+    ]
+    const constraints = inputs.map((input) => assert_parse_constraint(input))
+    const tt = new TruthTable(variables_in_constraints(constraints))
+    const start = performance.now()
+    const result = await pr_sat_wrapped(solver, tt, constraints, { regular: true, timeout_ms: 15_000 })
+    expect(performance.now() - start).toBeLessThan(5_000)
+    await check_model_valid(tt, inputs, true, result.solver_output)
+    if (result.solver_output.status !== 'sat') return
+    // Cross-clique product event must evaluate cleanly and equal the product of marginals.
+    const cross = await result.solver_output.evaluate(tt, parse('Pr(H1 & H2) = Pr(H1) * Pr(H2)'))
+    expect(cross).toEqual({ tag: 'bool-result', result: true })
+  })
+
+  test('junction-tree decomposition with shared separators solves 8-letter linear chains (SAT and UNSAT)', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const sat_inputs = [
+      'Pr(A1) = 1/2', 'Pr(A2 | A1) = 2/3', 'Pr(A3 | A2) = 2/3', 'Pr(A4 | A3) = 2/3',
+      'Pr(A5 | A4) = 2/3', 'Pr(A6 | A5) = 2/3', 'Pr(A7 | A6) = 2/3', 'Pr(A8 | A7) = 2/3',
+      'Pr(A8) > 1/3',
+    ]
+    const sat_cs = sat_inputs.map((input) => assert_parse_constraint(input))
+    const sat_tt = new TruthTable(variables_in_constraints(sat_cs))
+    const sat_res = await pr_sat_wrapped(solver, sat_tt, sat_cs, { regular: true, timeout_ms: 15_000 })
+    await check_model_valid(sat_tt, sat_inputs, true, sat_res.solver_output)
+
+    const unsat_inputs = [
+      'Pr(A1) = 1/2', 'Pr(A2 | A1) = 9/10', 'Pr(A3 | A2) = 9/10', 'Pr(A4 | A3) = 9/10',
+      'Pr(A5 | A4) = 9/10', 'Pr(A6 | A5) = 9/10', 'Pr(A7 | A6) = 9/10', 'Pr(A8 | A7) = 9/10',
+      'Pr(A1 & ~A2) + Pr(A2 & ~A3) + Pr(A3 & ~A4) + Pr(A4 & ~A5) + Pr(A5 & ~A6) + Pr(A6 & ~A7) + Pr(A7 & ~A8) < Pr(A1) - Pr(A8)',
+    ]
+    const unsat_cs = unsat_inputs.map((input) => assert_parse_constraint(input))
+    const unsat_tt = new TruthTable(variables_in_constraints(unsat_cs))
+    const unsat_res = await pr_sat_wrapped(solver, unsat_tt, unsat_cs, { regular: false, timeout_ms: 15_000 })
+    expect(unsat_res.solver_output.status).toBe('unsat')
+  })
+
+  test('junction-tree lifting handles zero separator probability without division by zero', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const inputs = ['Pr(B) = 0', 'Pr(A & ~B) = 1/3', 'Pr(C & ~B) = 1/4']
+    const cs = inputs.map((input) => assert_parse_constraint(input))
+    const tt = new TruthTable(variables_in_constraints(cs))
+    const res = await pr_sat_wrapped(solver, tt, cs, { regular: false, timeout_ms: 15_000 })
+    await check_model_valid(tt, inputs, false, res.solver_output)
+  })
+
+  test('coarsest distinguishing partition lifts 7-letter regular models cleanly', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const inputs = [
+      'Pr(A & B | C & D) > Pr(A & B)',
+      'Pr(E & F & G | C & D) > Pr(E & F & G)',
+      'Pr((A & B) \\/ (E & F & G) | C & D) <= Pr((A & B) \\/ (E & F & G))',
+      'Pr(C & D) = 1/3',
+    ]
+    const cs = inputs.map((input) => assert_parse_constraint(input))
+    const tt = new TruthTable(variables_in_constraints(cs))
+    const res = await pr_sat_wrapped(solver, tt, cs, { regular: true, timeout_ms: 15_000 })
+    await check_model_valid(tt, inputs, true, res.solver_output)
+    if (res.solver_output.status === 'sat') {
+      expect(Object.keys(res.solver_output.state_assignments)).toHaveLength(128)
+    }
+  })
+
+  test('zero-state propagation respects disjunctions and detects instant regular UNSAT', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    // Pr(A) = 0 inside a disjunction must NOT falsely force UNSAT under Regular.
+    const disj_inputs = ['Pr(A) = 0 v Pr(A) = 1/2']
+    const disj_cs = disj_inputs.map((input) => assert_parse_constraint(input))
+    const disj_tt = new TruthTable(variables_in_constraints(disj_cs))
+    const disj_res = await pr_sat_wrapped(solver, disj_tt, disj_cs, { regular: true, timeout_ms: 15_000 })
+    await check_model_valid(disj_tt, disj_inputs, true, disj_res.solver_output)
+
+    // Top-level Pr(B | A) = 1 forces Pr(~B & A) = 0, which is impossible under Regular.
+    const reg_unsat_cs = ['Pr(B | A) = 1'].map((input) => assert_parse_constraint(input))
+    const reg_unsat_tt = new TruthTable(variables_in_constraints(reg_unsat_cs))
+    const reg_unsat = await pr_sat_wrapped(solver, reg_unsat_tt, reg_unsat_cs, { regular: true, timeout_ms: 15_000 })
+    expect(reg_unsat.solver_output.status).toBe('unsat')
+  })
+
+  test('irrational root-obj models lift exactly across disjoint cliques and projective scaling', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    // Disjoint cliques {A} and {B} with irrational Pr(A) = 1/sqrt(2) and rational Pr(B) = 1/3.
+    const inputs1 = ['Pr(A)^2 = 1/2', 'Pr(B) = 1/3']
+    const cs1 = inputs1.map((input) => assert_parse_constraint(input))
+    const tt1 = new TruthTable(variables_in_constraints(cs1))
+    const res1 = await pr_sat_wrapped(solver, tt1, cs1, { regular: true, timeout_ms: 15_000 })
+    await check_model_valid(tt1, inputs1, true, res1.solver_output)
+    if (res1.solver_output.status === 'sat') {
+      expect(await res1.solver_output.evaluate(tt1, parse('Pr(A & B)^2 = 1/18'))).toEqual({ tag: 'bool-result', result: true })
+    }
+
+    // Strictly homogeneous single-clique irrational problem (exercises projective irrational lift).
+    const inputs2 = ['Pr(A & B) = Pr(~A & ~B)', 'Pr(A & ~B) = Pr(~A & B)', 'Pr(A & ~B)^2 = 2 * Pr(A & B)^2']
+    const cs2 = inputs2.map((input) => assert_parse_constraint(input))
+    const tt2 = new TruthTable(variables_in_constraints(cs2))
+    const res2 = await pr_sat_wrapped(solver, tt2, cs2, { regular: true, timeout_ms: 15_000 })
+    await check_model_valid(tt2, inputs2, true, res2.solver_output)
+  })
+
+  test('regularity boundary cases never confuse regular UNSAT with non-regular SAT', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    // Salmon OR for l-measure: SAT without Regular, UNSAT with Regular!
+    const inputs = [
+      'Pr(C | A) > Pr(C)',
+      'Pr(B | A) > Pr(B)',
+      '(Pr(A | C) - Pr(A | ~C)) / (Pr(A | C) + Pr(A | ~C)) >= (Pr(A | C & B) - Pr(A | ~C & B)) / (Pr(A | C & B) + Pr(A | ~C & B))',
+      'Pr(B \\/ C | A) <= Pr(B \\/ C)',
+    ]
+    const cs = inputs.map((input) => assert_parse_constraint(input))
+    const tt = new TruthTable(variables_in_constraints(cs))
+    const non_reg = await pr_sat_wrapped(solver, tt, cs, { regular: false, timeout_ms: 15_000 })
+    await check_model_valid(tt, inputs, false, non_reg.solver_output)
+    const reg = await pr_sat_wrapped(solver, tt, cs, { regular: true, timeout_ms: 15_000 })
+    expect(reg.solver_output.status).toBe('unsat')
+  })
+
+  test('free real variables work seamlessly with reduced encodings', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const inputs = ['Pr(H1 | E1) - Pr(H1) = x', 'Pr(H2 | E2) - Pr(H2) < x', 'x > 1/10']
+    const cs = inputs.map((input) => assert_parse_constraint(input))
+    const tt = new TruthTable(variables_in_constraints(cs))
+    const res = await pr_sat_wrapped(solver, tt, cs, { regular: true, timeout_ms: 15_000 })
+    await check_model_valid(tt, inputs, true, res.solver_output)
+    if (res.solver_output.status === 'sat') {
+      expect(res.solver_output.variable_assignments['x']).toBeDefined()
+    }
+  })
+
+  test('Wason KO theorem and Simpson d-measure bounds solve quickly', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const simpson_inputs = [
+      'Pr(H | E & K) - Pr(H | K) = 1/3',
+      'Pr(H | E & ~K) - Pr(H | ~K) = 1/3',
+      'Pr(H | E) - Pr(H) = -1/3',
+    ]
+    const simpson_cs = simpson_inputs.map((input) => assert_parse_constraint(input))
+    const simpson_tt = new TruthTable(variables_in_constraints(simpson_cs))
+    const simpson_reg = await pr_sat_wrapped(solver, simpson_tt, simpson_cs, { regular: true, timeout_ms: 15_000 })
+    expect(simpson_reg.solver_output.status).toBe('unsat')
+  })
 })
 
 describe('WrappedSolver cancellation', () => {

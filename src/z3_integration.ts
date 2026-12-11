@@ -2,19 +2,20 @@ import { Arith, Bool, Context, Expr, init, Model, Tactic, Z3HighLevel, Z3LowLeve
 import { match_s, S, spv, clause, s_to_string, default_clause } from "./s"
 import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, constraint_to_smtlib, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, translate_constraint_or_real_expr, eliminate_state_variable_index_in_constraint_or_real_expr, guard_div0_conditions_in_constraint, checked_integer_exponent, real_variable_id } from "./pr_sat"
 import { ConstraintOrRealExpr, PrSat } from "./types"
-import { PORTFOLIO, solver_input, type SolverStrategy } from './solver_inputs'
+import { build_solver_plan, type AttemptAccept, type ModelLift, type SolverStrategy } from './solver_inputs'
 import { as_array, assert, assert_exists, assert_result, fallthrough, Res, sleep } from "./utils"
 
 type RealExpr = PrSat['RealExpr']
 type Constraint = PrSat['Constraint']
 
+// Set by vite.config.ts in the page's build; absent in the unit tests.
+declare const __Z3_ASSET_VERSION__: string | undefined
+
 export const init_z3 = async (): Promise<Z3HighLevel & Z3LowLevel> => {
-    // console.log('Initializing z3...')
-    // const init_start = performance.now()
-    const z3_interface = await init()
-    // const init_end = performance.now()
-    // console.log('done!')
-    // console.log(`init time: ${(init_end - init_start) / 1000} seconds.`)
+    // The page loads z3-built.js under a content hash (see vite.config.ts).
+    // Ask for z3-built.wasm under the same one, so both can be cached.
+    const version = typeof __Z3_ASSET_VERSION__ === 'string' ? __Z3_ASSET_VERSION__ : undefined
+    const z3_interface = await init(version === undefined ? {} : { locateFile: (file: string, directory: string) => `${directory}${file}?v=${version}` })
     return z3_interface
 }
 
@@ -148,7 +149,13 @@ export type FancyEvaluatorOutput =
 // }
 
 // The given Solver should already have all the other variables inside it declared but if not I will CRY.
-export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
+export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends string>(
+  ctx: Context<CtxKey>,
+  model: Model<CtxKey>,
+  tt: TruthTable,
+  c_or_re: ConstraintOrRealExpr,
+  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+): Promise<FancyEvaluatorOutput> => {
   const free_sentence_vars = free_sentence_variables_in_constraint_or_real_expr(c_or_re, new LetterSet(), new LetterSet([...tt.letters()]))
   const free_real_vars = free_real_variables_in_constraint_or_real_expr(c_or_re, new Set<string>())
   for (const declared of tt.variables.real) {
@@ -167,7 +174,7 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
       const translated = translate_constraint(tt, c)
       const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(tt.n_states(), index_to_eliminate, { tag: 'constraint', constraint: translated })
       if (eliminated.tag !== 'constraint') throw new Error('Expected constraint after elimination')
-      const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true)  // true = model_completion to evaluate eliminated variables
+      const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint, state_values), true)  // true = model_completion to evaluate eliminated variables
       if (result.sexpr() === 'false') {
         return true
       }
@@ -187,7 +194,7 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
       { tag: 'constraint', constraint: guarded },
     )
     if (eliminated.tag !== 'constraint') throw new Error('Expected constraint after elimination')
-    const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint), true)
+    const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint, state_values), true)
     const is_true = result.sexpr() === 'true'
     return has_undefined_term() ? { tag: 'bool-result', result: is_true, undefined_terms: true } : { tag: 'bool-result', result: is_true }
   }
@@ -199,7 +206,7 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
 
   const translated_c_or_re = translate_constraint_or_real_expr(tt, c_or_re)
   const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(tt.n_states(), index_to_eliminate, translated_c_or_re)
-  const to_evaluate_z3 = constraint_or_real_expr_to_z3_expr(ctx, model, eliminated)
+  const to_evaluate_z3 = constraint_or_real_expr_to_z3_expr(ctx, model, eliminated, state_values)
   const output = await expr_to_assignment(ctx, model, to_evaluate_z3)
 
   return { tag: 'result', result: output }
@@ -580,18 +587,225 @@ export const model_to_assignments = async <CtxKey extends string>(ctx: Context<C
   return assignments_map
 }
 
-const constraint_or_real_expr_to_z3_expr = <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, c_or_re: ConstraintOrRealExpr): Expr<CtxKey> => {
+// ---------- exact lifting of reduced / projective models ----------
+type BigQ = { n: bigint, d: bigint }
+const big_gcd = (a: bigint, b: bigint): bigint => {
+  a = a < 0n ? -a : a; b = b < 0n ? -b : b
+  while (b) [a, b] = [b, a % b]
+  return a
+}
+const big_q = (n: bigint, d = 1n): BigQ => {
+  if (d < 0n) { n = -n; d = -d }
+  const g = big_gcd(n, d) || 1n
+  return { n: n / g, d: d / g }
+}
+const big_mul = (a: BigQ, b: BigQ): BigQ => big_q(a.n * b.n, a.d * b.d)
+const big_div = (a: BigQ, b: BigQ): BigQ => big_q(a.n * b.d, a.d * b.n)
+
+const assignment_to_big_q = (output: ModelAssignmentOutput): BigQ | undefined => {
+  if (output.tag === 'literal') {
+    const text = literal_text(output)
+    if (/^[0-9]+$/.test(text)) return big_q(BigInt(text), 1n)
+    const dec = /^([0-9]+)\.([0-9]+)$/.exec(text)
+    if (dec !== null) return big_q(BigInt(dec[1] + dec[2]), 10n ** BigInt(dec[2].length))
+    return undefined
+  }
+  if (output.tag === 'negative') {
+    const inner = assignment_to_big_q(output.inner)
+    return inner === undefined ? undefined : { n: -inner.n, d: inner.d }
+  }
+  if (output.tag === 'rational') {
+    const num = assignment_to_big_q(output.numerator)
+    const den = assignment_to_big_q(output.denominator)
+    if (num === undefined || den === undefined || den.n === 0n) return undefined
+    return big_div(num, den)
+  }
+  return undefined
+}
+
+const bigint_to_literal_assignment = (b: bigint): ModelAssignmentOutput => {
+  const value = Number(b)
+  return Number.isSafeInteger(value) ? { tag: 'literal', value } : { tag: 'literal', value, source: b.toString() }
+}
+
+const big_q_to_assignment = (r: BigQ): ModelAssignmentOutput => {
+  if (r.n < 0n) return { tag: 'negative', inner: big_q_to_assignment({ n: -r.n, d: r.d }) }
+  if (r.d === 1n) return bigint_to_literal_assignment(r.n)
+  return { tag: 'rational', numerator: bigint_to_literal_assignment(r.n), denominator: bigint_to_literal_assignment(r.d) }
+}
+
+const big_q_to_z3 = <CtxKey extends string>(ctx: Context<CtxKey>, r: BigQ): Arith<CtxKey> =>
+  r.d === 1n ? ctx.Real.val(r.n.toString()) : ctx.Div(ctx.Real.val(r.n.toString()), ctx.Real.val(r.d.toString()))
+
+const lift_reduced_model = async <CtxKey extends string>(
+  ctx: Context<CtxKey>,
+  model: Model<CtxKey>,
+  lift: Extract<ModelLift, { kind: 'reduced' }>,
+): Promise<{ state_assignments: Record<number, ModelAssignmentOutput>, state_values: Map<number, Arith<CtxKey>> }> => {
+  // 1. Evaluate every clique bucket value in the reduced model.
+  const raw_bucket_vals: Arith<CtxKey>[][] = []
+  for (const clique of lift.cliques) {
+    const vals: Arith<CtxKey>[] = []
+    for (const be of clique.bucket_exprs) {
+      if (be.kind === 'zero') {
+        vals.push(ctx.Real.val(0))
+      } else if (be.kind === 'one') {
+        vals.push(ctx.Real.val(1))
+      } else if (be.kind === 'var') {
+        const v = await ctx.simplify(model.eval(ctx.Const(be.name, ctx.Real.sort()), true)) as Arith<CtxKey>
+        vals.push(v)
+      } else {
+        const other_exprs = be.others.map(nm => ctx.Const(nm, ctx.Real.sort()))
+        const sum_expr = other_exprs.length === 1 ? other_exprs[0] : ctx.Sum(other_exprs[0], ...other_exprs.slice(1))
+        const v = await ctx.simplify(model.eval(ctx.Sub(ctx.Real.val(1), sum_expr), true)) as Arith<CtxKey>
+        vals.push(v)
+      }
+    }
+    raw_bucket_vals.push(vals)
+  }
+
+  // 2. Normalize if projective (single clique with one positive bucket fixed to 1).
+  let bucket_probs: Arith<CtxKey>[][]
+  if (lift.projective && raw_bucket_vals.length === 1) {
+    const vals = raw_bucket_vals[0]
+    const total = vals.length === 1 ? vals[0] : await ctx.simplify(ctx.Sum(vals[0], ...vals.slice(1))) as Arith<CtxKey>
+    const norm: Arith<CtxKey>[] = []
+    for (const v of vals) {
+      norm.push(await ctx.simplify(ctx.Div(v, total)) as Arith<CtxKey>)
+    }
+    bucket_probs = [norm]
+  } else {
+    bucket_probs = raw_bucket_vals
+  }
+
+  // 3. Evaluate separator marginals (computed in clique_a).
+  const sep_probs: Arith<CtxKey>[][] = []
+  for (const sep of lift.separators) {
+    const clique_vals = bucket_probs[sep.clique_a]
+    const svals: Arith<CtxKey>[] = []
+    for (const bs of sep.sep_buckets) {
+      if (bs.length === 0) {
+        svals.push(ctx.Real.val(0))
+      } else if (bs.length === 1) {
+        svals.push(clique_vals[bs[0]])
+      } else {
+        svals.push(await ctx.simplify(ctx.Sum(clique_vals[bs[0]], ...bs.slice(1).map(bi => clique_vals[bi]))) as Arith<CtxKey>)
+      }
+    }
+    sep_probs.push(svals)
+  }
+
+  const n_orig = lift.cliques[0].state_to_bucket.length
+  const state_assignments: Record<number, ModelAssignmentOutput> = {}
+  const state_values = new Map<number, Arith<CtxKey>>()
+
+  // 4. Fast exact BigInt rational path when every bucket and separator value is rational.
+  const bucket_qs = bucket_probs.map(row => row.map(v => assignment_to_big_q(parse_to_assignment(parse_s(v.sexpr())))))
+  const sep_qs = sep_probs.map(row => row.map(v => assignment_to_big_q(parse_to_assignment(parse_s(v.sexpr())))))
+  const all_rational = bucket_qs.every(row => row.every(x => x !== undefined)) && sep_qs.every(row => row.every(x => x !== undefined))
+
+  if (all_rational) {
+    const cache = new Map<string, { assign: ModelAssignmentOutput, arith: Arith<CtxKey> }>()
+    for (let i = 0; i < n_orig; i++) {
+      const key = lift.cliques.map(c => c.state_to_bucket[i]).join(',') + '|' + lift.separators.map(s => s.state_to_sep_id[i]).join(',')
+      let entry = cache.get(key)
+      if (entry === undefined) {
+        let num = big_q(1n, 1n)
+        let is_zero = false
+        for (let ci = 0; ci < lift.cliques.length; ci++) {
+          const bi = lift.cliques[ci].state_to_bucket[i]
+          const bq = bucket_qs[ci][bi]!
+          if (bq.n === 0n) { is_zero = true; break }
+          const sz = BigInt(lift.cliques[ci].bucket_sizes[bi])
+          num = big_mul(num, big_q(bq.n, bq.d * sz))
+        }
+        if (!is_zero) {
+          for (let ei = 0; ei < lift.separators.length; ei++) {
+            const sid = lift.separators[ei].state_to_sep_id[i]
+            const sq = sep_qs[ei][sid]!
+            if (sq.n === 0n) { is_zero = true; break }
+            num = big_div(num, sq)
+          }
+        }
+        const final_q = is_zero ? big_q(0n, 1n) : num
+        entry = { assign: big_q_to_assignment(final_q), arith: big_q_to_z3(ctx, final_q) }
+        cache.set(key, entry)
+      }
+      state_assignments[i] = entry.assign
+      state_values.set(i, entry.arith)
+    }
+    return { state_assignments, state_values }
+  }
+
+  // 5. General exact algebraic path (handles root-obj irrationals cleanly, cached per bucket tuple).
+  const is_zero_arith = (a: Arith<CtxKey>): boolean => {
+    const sx = a.sexpr()
+    return sx === '0' || sx === '0.0'
+  }
+  const cache = new Map<string, { assign: ModelAssignmentOutput, arith: Arith<CtxKey> }>()
+  for (let i = 0; i < n_orig; i++) {
+    const key = lift.cliques.map(c => c.state_to_bucket[i]).join(',') + '|' + lift.separators.map(s => s.state_to_sep_id[i]).join(',')
+    let entry = cache.get(key)
+    if (entry === undefined) {
+      let is_zero = false
+      const num_factors: Arith<CtxKey>[] = []
+      for (let ci = 0; ci < lift.cliques.length; ci++) {
+        const bi = lift.cliques[ci].state_to_bucket[i]
+        const bv = bucket_probs[ci][bi]
+        if (is_zero_arith(bv)) { is_zero = true; break }
+        const sz = lift.cliques[ci].bucket_sizes[bi]
+        num_factors.push(sz === 1 ? bv : ctx.Div(bv, ctx.Real.val(sz)))
+      }
+      const den_factors: Arith<CtxKey>[] = []
+      if (!is_zero) {
+        for (let ei = 0; ei < lift.separators.length; ei++) {
+          const sid = lift.separators[ei].state_to_sep_id[i]
+          const sv = sep_probs[ei][sid]
+          if (is_zero_arith(sv)) { is_zero = true; break }
+          den_factors.push(sv)
+        }
+      }
+      let arith: Arith<CtxKey>
+      if (is_zero) {
+        arith = ctx.Real.val(0)
+      } else {
+        const num_expr = num_factors.length === 1 ? num_factors[0] : ctx.Product(num_factors[0], ...num_factors.slice(1))
+        const raw = den_factors.length === 0
+          ? num_expr
+          : ctx.Div(num_expr, den_factors.length === 1 ? den_factors[0] : ctx.Product(den_factors[0], ...den_factors.slice(1)))
+        arith = await ctx.simplify(raw) as Arith<CtxKey>
+      }
+      entry = { assign: parse_to_assignment(parse_s(arith.sexpr())), arith }
+      cache.set(key, entry)
+    }
+    state_assignments[i] = entry.assign
+    state_values.set(i, entry.arith)
+  }
+  return { state_assignments, state_values }
+}
+
+const constraint_or_real_expr_to_z3_expr = <CtxKey extends string>(
+  ctx: Context<CtxKey>,
+  model: Model<CtxKey>,
+  c_or_re: ConstraintOrRealExpr,
+  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+): Expr<CtxKey> => {
   if (c_or_re.tag === 'constraint') {
-    return constraint_to_bool(ctx, model, c_or_re.constraint)
+    return constraint_to_bool(ctx, model, c_or_re.constraint, state_values)
   } else if (c_or_re.tag === 'real_expr') {
-    return real_expr_to_arith(ctx, model, c_or_re.real_expr)
+    return real_expr_to_arith(ctx, model, c_or_re.real_expr, state_values)
   } else {
     return fallthrough('constraint_or_real_expr_to_z3_expr', c_or_re)
   }
 }
 
-export const real_expr_to_arith = <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, expr: RealExpr): Arith<CtxKey> => {
-  const sub = (expr: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, expr)
+export const real_expr_to_arith = <CtxKey extends string>(
+  ctx: Context<CtxKey>,
+  model: Model<CtxKey>,
+  expr: RealExpr,
+  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+): Arith<CtxKey> => {
+  const sub = (expr: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, expr, state_values)
   if (expr.tag === 'divide') {
     return ctx.Div(sub(expr.numerator), sub(expr.denominator))
   } else if (expr.tag === 'given_probability') {
@@ -622,8 +836,10 @@ export const real_expr_to_arith = <CtxKey extends string>(ctx: Context<CtxKey>, 
     if (expr.indices.length === 0) {
       return ctx.Real.val(0)
     } else {
-      const first_var_expr = ctx.Const(state_index_id(expr.indices[0]), ctx.Real.sort())
-      const rest_var_exprs = expr.indices.slice(1).map((state_index) => ctx.Const(state_index_id(state_index), ctx.Real.sort()))
+      const state_arith = (state_index: number): Arith<CtxKey> =>
+        state_values?.get(state_index) ?? ctx.Const(state_index_id(state_index), ctx.Real.sort())
+      const first_var_expr = state_arith(expr.indices[0])
+      const rest_var_exprs = expr.indices.slice(1).map(state_arith)
       return ctx.Sum(first_var_expr, ...rest_var_exprs)
     }
   } else if (expr.tag === 'variable') {
@@ -633,9 +849,14 @@ export const real_expr_to_arith = <CtxKey extends string>(ctx: Context<CtxKey>, 
   }
 }
 
-export const constraint_to_bool = <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, c: Constraint): Bool<CtxKey> => {
-  const sub = (c: Constraint): Bool<CtxKey> => constraint_to_bool(ctx, model, c)
-  const sub_real = (e: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, e)
+export const constraint_to_bool = <CtxKey extends string>(
+  ctx: Context<CtxKey>,
+  model: Model<CtxKey>,
+  c: Constraint,
+  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+): Bool<CtxKey> => {
+  const sub = (c: Constraint): Bool<CtxKey> => constraint_to_bool(ctx, model, c, state_values)
+  const sub_real = (e: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, e, state_values)
   if (c.tag === 'biconditional') {
     return ctx.Iff(sub(c.left), sub(c.right))
   } else if (c.tag === 'conditional') {
@@ -768,12 +989,19 @@ export type WrappedSolverResult =
   | { status: 'cancelled' }
 
 /** The largest part of the time limit that the short attempts may use together. */
-export const PORTFOLIO_SHARE = 0.15
+export const PORTFOLIO_SHARE = 0.25
 // How long past its own limit a short attempt may run before it is interrupted.
 const BACKSTOP_MS = 200
 
-/** One short try with an alternative input, before the usual one. */
-export type SolverAttempt = { smtlib: string, strategy: SolverStrategy, ms: number }
+/** One short try with an alternative input, before the fallback input. */
+export type SolverAttempt = {
+  smtlib: string
+  strategy: SolverStrategy
+  ms: number
+  accept?: AttemptAccept
+  lift?: ModelLift
+  full_budget?: boolean
+}
 
 type SolverOptions2 = {
   regular: boolean
@@ -800,27 +1028,9 @@ export type PrSATResult = {
   solver_output: WrappedSolverResult
 }
 
-/** The short attempts made before the usual input; see PORTFOLIO in solver_inputs.ts. */
-export const portfolio_attempts = (tt: TruthTable, constraints: Constraint[], regular: boolean, states_input: string): SolverAttempt[] => {
-  const inputs = new Map<string, string | undefined>([['states', states_input]])
-  const input = (kind: 'states' | 'terms' | 'terms_cleared'): string | undefined => {
-    if (!inputs.has(kind)) {
-      try {
-        inputs.set(kind, solver_input(tt, constraints, regular, kind as 'terms' | 'terms_cleared'))
-      } catch (error) {
-        console.error(`Unable to build the ${kind} solver input`, error)
-        inputs.set(kind, undefined)
-      }
-    }
-    return inputs.get(kind)
-  }
-  const attempts: SolverAttempt[] = []
-  for (const step of PORTFOLIO) {
-    const smtlib = input(step.input)
-    if (smtlib !== undefined) attempts.push({ smtlib, strategy: step.strategy, ms: step.ms })
-  }
-  return attempts
-}
+/** The short attempts made before the fallback input; see build_solver_plan in solver_inputs.ts. */
+export const portfolio_attempts = (tt: TruthTable, constraints: Constraint[], regular: boolean, states_input: string): SolverAttempt[] =>
+  build_solver_plan(tt, constraints, regular, states_input).attempts
 
 export const pr_sat_wrapped = async (
   solver: WrappedSolver,
@@ -838,7 +1048,6 @@ export const pr_sat_wrapped = async (
 
   const smtlib_lines = constraints_to_smtlib_lines(tt, index_to_eliminate, elim_constraints)
   const smtlib_string = smtlib_lines.map((s) => s_to_string(s, false)).join('\n')
-  const result = await solver.solve(smtlib_string, timeout_ms, abort_signal, cancel_fallback, portfolio_attempts(tt, constraints, regular, smtlib_string))
   const output_constraints = {
     original: constraints,
     translated,
@@ -846,10 +1055,25 @@ export const pr_sat_wrapped = async (
     eliminated: elim_constraints,
   }
 
+  const plan = build_solver_plan(tt, constraints, regular, smtlib_string)
+  if (plan.instant_unsat) {
+    return {
+      constraints: output_constraints,
+      smtlib_input: smtlib_string + `\n(check-sat)`,
+      solver_output: { status: 'unsat' },
+    }
+  }
+
+  const result = await solver.solve(plan.fallback_smtlib, timeout_ms, abort_signal, cancel_fallback, plan.attempts, plan.fallback_lift)
+
   if (result.status === 'sat') {
-    const elim_var_value = await result.evaluate(tt, { tag: 'real_expr', real_expr: redef })
-    if (elim_var_value.tag !== 'result') {
-      throw new Error('Oh no error when trying to calculate eliminated variable!')
+    let state_assignments = result.state_assignments
+    if (state_assignments[index_to_eliminate] === undefined) {
+      const elim_var_value = await result.evaluate(tt, { tag: 'real_expr', real_expr: redef })
+      if (elim_var_value.tag !== 'result') {
+        throw new Error('Oh no error when trying to calculate eliminated variable!')
+      }
+      state_assignments = { ...state_assignments, [index_to_eliminate]: elim_var_value.result }
     }
 
     const variable_assignments: Record<string, ModelAssignmentOutput> = {}
@@ -866,7 +1090,7 @@ export const pr_sat_wrapped = async (
       smtlib_input: smtlib_string + `\n(check-sat)\n(get-model)`,
       solver_output: {
         ...result,
-        state_assignments: { ...result.state_assignments, [index_to_eliminate]: elim_var_value.result },
+        state_assignments,
         variable_assignments,
       }
     }
@@ -973,7 +1197,20 @@ export class WrappedSolver {
   private tactics = new Map<string, Tactic<'main'>>()
 
   private make_solver(ctx: Context<'main'>, strategy: SolverStrategy) {
+    if (strategy.tactic === 'qflra') return new ctx.Solver('QF_LRA')
     if (strategy.tactic === 'default') return new ctx.Solver('QF_NRA')
+    if (strategy.tactic === 'pre-nlsat') {
+      const cache_key = JSON.stringify(strategy)
+      let tactic = this.tactics.get(cache_key)
+      if (tactic === undefined) {
+        const inner = strategy.params === undefined || Object.keys(strategy.params).length === 0
+          ? 'qfnra-nlsat'
+          : ctx.With('qfnra-nlsat', strategy.params)
+        tactic = ctx.AndThen('simplify', 'propagate-values', 'solve-eqs', inner)
+        this.tactics.set(cache_key, tactic)
+      }
+      return tactic.solver()
+    }
     let tactic = this.tactics.get(strategy.tactic)
     if (tactic === undefined) {
       tactic = new ctx.Tactic(strategy.tactic)
@@ -1017,7 +1254,14 @@ export class WrappedSolver {
    * cancels a solve when it runs out. The attempts together use at most
    * PORTFOLIO_SHARE of it: their times are scaled down for a short limit.
    */
-  async solve(smtlib_string: string, timeout_ms: number, abort_signal?: AbortSignal, cancel_fallback?: () => Promise<undefined>, attempts: readonly SolverAttempt[] = []): Promise<WrappedSolverResult> {
+  async solve(
+    smtlib_string: string,
+    timeout_ms: number,
+    abort_signal?: AbortSignal,
+    cancel_fallback?: () => Promise<undefined>,
+    attempts: readonly SolverAttempt[] = [],
+    fallback_lift: ModelLift = { kind: 'direct' },
+  ): Promise<WrappedSolverResult> {
     // On cancel, attempt interrupt.
     // If the interrupt succeeds within a certain timeout, resolve with a 'cancel' status.
     // If the interrupt does NOT succeed within the timeout, resolve anyway with a 'cancel' status.
@@ -1041,7 +1285,14 @@ export class WrappedSolver {
         // One attempt: a fresh solver for this input and strategy. A short
         // attempt is also interrupted if Z3 overruns its time limit, which
         // the smt strategy can do by seconds.
-        const attempt = async (input: string, strategy: SolverStrategy, ms: number, backstop: boolean): Promise<WrappedSolverResult> => {
+        const attempt = async (
+          input: string,
+          strategy: SolverStrategy,
+          ms: number,
+          backstop: boolean,
+          lift: ModelLift = { kind: 'direct' },
+          accept: AttemptAccept = 'both',
+        ): Promise<WrappedSolverResult> => {
           const solver = this.make_solver(used_ctx, strategy)
           // The model holds its own reference, so the solver can be freed as
           // soon as this attempt is over.
@@ -1067,12 +1318,23 @@ export class WrappedSolver {
             const result = await solver.check()
             clearTimeout(overrun)
             if (result === 'sat') {
+              if (accept === 'unsat-only') return { status: 'unknown' }
               const model = solver.model()
+              if (lift.kind === 'reduced') {
+                const lifted = await lift_reduced_model(used_ctx, model, lift)
+                const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
+                  return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re, lifted.state_values)
+                }
+                return { status: 'sat', evaluate, state_assignments: lifted.state_assignments, variable_assignments: {} }
+              }
               const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
                 return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re)
               }
               const state_assignments = await model_to_assignments(used_ctx, model)
               return { status: 'sat', evaluate, state_assignments, variable_assignments: {} }
+            } else if (result === 'unsat') {
+              if (accept === 'sat-only') return { status: 'unknown' }
+              return { status: 'unsat' }
             } else if (result === 'unknown') {
               let reason: string | undefined
               try {
@@ -1102,25 +1364,30 @@ export class WrappedSolver {
         }
 
         const started = performance.now()
-        const planned = attempts.reduce((total, step) => total + step.ms, 0)
+        const planned = attempts.reduce((total, step) => total + (step.full_budget ? 0 : step.ms), 0)
         const scale = planned === 0 ? 1 : Math.min(1, PORTFOLIO_SHARE * timeout_ms / planned)
         try {
           for (const step of attempts) {
             if (abort_signal?.aborted) return { status: 'cancelled' }
+            const remaining = timeout_ms - (performance.now() - started)
+            if (remaining <= 0) return { status: 'unknown', reason: 'timeout' }
+            const slice_ms = step.full_budget
+              ? Math.max(1, Math.round(remaining))
+              : Math.min(Math.max(1, Math.round(remaining)), Math.max(1, Math.round(step.ms * scale)))
             let result: WrappedSolverResult
             try {
-              result = await attempt(step.smtlib, step.strategy, Math.max(1, Math.round(step.ms * scale)), true)
+              result = await attempt(step.smtlib, step.strategy, slice_ms, !step.full_budget, step.lift ?? { kind: 'direct' }, step.accept ?? 'both')
             } catch (error) {
               // An alternative input that Z3 cannot read is skipped.
               console.error('Skipping a solver attempt', error)
               continue
             }
             if (result.status === 'sat' || result.status === 'unsat') return result
-            // Z3 has stopped working; the usual attempt could not run either.
+            // Z3 has stopped working; the fallback attempt could not run either.
             if (result.status === 'exception' && /abort|out of memory|\boom\b/i.test(result.message)) return result
           }
           if (abort_signal?.aborted) return { status: 'cancelled' }
-          return await attempt(smtlib_string, { tactic: 'default' }, Math.max(1, Math.round(timeout_ms - (performance.now() - started))), false)
+          return await attempt(smtlib_string, { tactic: 'default' }, Math.max(1, Math.round(timeout_ms - (performance.now() - started))), false, fallback_lift, 'both')
         } finally {
           abort_signal?.removeEventListener('abort', on_abort)
         }
