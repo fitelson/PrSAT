@@ -227,4 +227,91 @@ describe('structural reductions and exact lifting (classical, ERS, CCK)', () => 
       }
     }
   }, 180_000)
+
+  test('sum-sign relaxation proves classical coherence-vs-Shogenji UNSAT (regular and non-regular)', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const sum_k =
+      '(Pr(A | B & C & K) - Pr(A | ~(B & C) & K)) / (Pr(A | B & C & K) + Pr(A | ~(B & C) & K))' +
+      ' + (Pr(B | A & C & K) - Pr(B | ~(A & C) & K)) / (Pr(B | A & C & K) + Pr(B | ~(A & C) & K))' +
+      ' + (Pr(C | A & B & K) - Pr(C | ~(A & B) & K)) / (Pr(C | A & B & K) + Pr(C | ~(A & B) & K))'
+    const coh_with_k = [
+      'Pr(A & B & C | K) <= Pr(A | K) * Pr(B | K) * Pr(C | K)',
+      `${sum_k} > 0`,
+      'Pr(A | B & K) > Pr(A | K)',
+      'Pr(B | C & K) > Pr(B | K)',
+      'Pr(C | A & K) > Pr(C | K)',
+    ]
+    const coh_without_k = [
+      'Pr(A & B & C) <= Pr(A) * Pr(B) * Pr(C)',
+      '(Pr(A | B & C) - Pr(A | ~(B & C))) / (Pr(A | B & C) + Pr(A | ~(B & C)))' +
+        ' + (Pr(B | A & C) - Pr(B | ~(A & C))) / (Pr(B | A & C) + Pr(B | ~(A & C)))' +
+        ' + (Pr(C | A & B) - Pr(C | ~(A & B))) / (Pr(C | A & B) + Pr(C | ~(A & B))) > 0',
+      'Pr(A | B) > Pr(A)',
+      'Pr(B | C) > Pr(B)',
+      'Pr(C | A) > Pr(C)',
+    ]
+    const coh_avg_with_k = [coh_with_k[0], `(${sum_k}) / 3 >= 0`, ...coh_with_k.slice(2)]
+    const coh_eq_zero_with_k = [coh_with_k[0], `${sum_k} = 0`, ...coh_with_k.slice(2)]
+
+    for (const [lines, regular] of [
+      [coh_with_k, true],
+      [coh_with_k, false],
+      [coh_without_k, true],
+      [coh_without_k, false],
+      [coh_avg_with_k, true],
+      [coh_avg_with_k, false],
+      [coh_eq_zero_with_k, true],
+      [coh_eq_zero_with_k, false],
+    ] as const) {
+      const cs = lines.map(assert_parse_constraint)
+      const tt = new TruthTable(variables_in_constraints(cs))
+      const res = await pr_sat_wrapped(solver, tt, cs, { regular, timeout_ms: 15_000 })
+      expect(res.solver_output.status).toBe('unsat')
+    }
+  }, 60_000)
+
+  test('sum-sign relaxation preserves SAT models and UNSAT verdicts across classical, ERS, and CCK', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+    const classical_sat = [
+      [
+        '(Pr(A | B) - Pr(A | ~B)) / (Pr(A | B) + Pr(A | ~B)) + (Pr(C | D) - Pr(C | ~D)) / (Pr(C | D) + Pr(C | ~D)) > 1/4',
+        'Pr(C | D) < Pr(C)',
+      ],
+      ['Pr(A | B) + Pr(B | C) + Pr(C | A) > 2'],
+    ]
+    for (const inputs of classical_sat) {
+      const cs = inputs.map(assert_parse_constraint)
+      const tt = new TruthTable(variables_in_constraints(cs))
+      const res = await pr_sat_wrapped(solver, tt, cs, { regular: true, timeout_ms: 15_000 })
+      expect(res.solver_output.status).toBe('sat')
+      expect(await holds_in_model(tt, inputs, res.solver_output, true)).toBe(true)
+    }
+
+    const sum_unsat = ['Pr(A | B) + Pr(B | C) + Pr(C | A) > 3']
+    const sum_sat = ['Pr(A | B) + Pr(B | C) + Pr(C | A) > 2']
+    for (const mode of ['classical', 'ers', 'cck'] as const) {
+      const unsat_cs = sum_unsat.map(assert_parse_constraint)
+      const unsat_vars = variables_in_constraints(unsat_cs)
+      const unsat_tt = mode === 'cck' ? new CCKTruthTable(unsat_vars) : new TruthTable(unsat_vars)
+      const unsat_res = mode === 'cck'
+        ? await cck_sat_wrapped(solver, unsat_tt, unsat_cs, { regular: true, timeout_ms: 15_000 })
+        : mode === 'ers'
+          ? await pr3_sat_wrapped(solver, unsat_tt, unsat_cs, { regular: true, timeout_ms: 15_000 })
+          : await pr_sat_wrapped(solver, unsat_tt, unsat_cs, { regular: true, timeout_ms: 15_000 })
+      expect(unsat_res.solver_output.status).toBe('unsat')
+
+      const sat_cs = sum_sat.map(assert_parse_constraint)
+      const sat_vars = variables_in_constraints(sat_cs)
+      const sat_tt = mode === 'cck' ? new CCKTruthTable(sat_vars) : new TruthTable(sat_vars)
+      const sat_res = mode === 'cck'
+        ? await cck_sat_wrapped(solver, sat_tt, sat_cs, { regular: true, timeout_ms: 15_000 })
+        : mode === 'ers'
+          ? await pr3_sat_wrapped(solver, sat_tt, sat_cs, { regular: true, timeout_ms: 15_000 })
+          : await pr_sat_wrapped(solver, sat_tt, sat_cs, { regular: true, timeout_ms: 15_000 })
+      expect(sat_res.solver_output.status).toBe('sat')
+      expect(await holds_in_model(sat_tt, sum_sat, sat_res.solver_output, true)).toBe(true)
+    }
+  }, 60_000)
 })
