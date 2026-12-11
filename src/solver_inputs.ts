@@ -92,6 +92,8 @@ export type PlannedAttempt = {
   lift?: ModelLift
   // When true (e.g. exact QF_LRA fast path), give the attempt the full solve budget.
   full_budget?: boolean
+  /** Optional cap as a fraction of remaining time (excluded from `planned` scaling). */
+  remaining_share?: number
   /** Sound unsat-only case split: returns UNSAT iff every branch returns UNSAT. */
   unsat_branches?: string[]
 }
@@ -885,7 +887,6 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
     if (info.var_names.every(v => zero_buckets.has(v))) instant_unsat = true
   }
 
-  const active_vars = all_bucket_vars.filter(v => !zero_buckets.has(v))
   const is_state_var = (id: string) => id.startsWith('@b_')
 
   const sum_vars = (vars: string[]): RealExpr => {
@@ -912,6 +913,11 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
         const ci = find_clique({ tag: 'conjunction', left: e.arg, right: e.given })
         const num_vars = sentence_to_buckets(ci, { tag: 'conjunction', left: e.arg, right: e.given }).map(bi => clique_infos[ci].var_names[bi])
         const den_vars = sentence_to_buckets(ci, e.given).map(bi => clique_infos[ci].var_names[bi])
+        if (collapse_full_clique) {
+          const live_in_clique = clique_infos[ci].var_names.filter(v => !zero_buckets.has(v))
+          const hit = new Set(den_vars)
+          if (live_in_clique.length > 0 && live_in_clique.every(v => hit.has(v))) return sum_vars(num_vars)
+        }
         return { tag: 'divide', numerator: sum_vars(num_vars), denominator: sum_vars(den_vars) }
       }
       case 'negative': return { tag: 'negative', expr: trans_real(e.expr, collapse_full_clique) }
@@ -924,6 +930,52 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
   }
 
   const guarded_orig = constraints.map(guard_div0_conditions_in_constraint)
+
+  // Exact unused-bucket zeroing for non-regular strictly homogeneous single-clique
+  // problems (e.g., all constraints conditioned on K so ~K is unused): when a
+  // top-level atomic conditional probability guarantees positive mass on the used
+  // buckets U, rescaling U to sum to 1 and setting unused buckets W = 0 is an exact
+  // equivalence for both SAT and UNSAT.
+  if (!regular && !instant_unsat && clique_infos.length === 1) {
+    const expr_has_given = (e: RealExpr): boolean => {
+      switch (e.tag) {
+        case 'given_probability': return true
+        case 'negative': return expr_has_given(e.expr)
+        case 'plus': case 'minus': case 'multiply': return expr_has_given(e.left) || expr_has_given(e.right)
+        case 'divide': return expr_has_given(e.numerator) || expr_has_given(e.denominator)
+        case 'power': return expr_has_given(e.base) || expr_has_given(e.exponent)
+        default: return false
+      }
+    }
+    const has_top_level_atomic_given = top_level.some(c =>
+      c.tag !== 'negation' && c.tag !== 'conjunction' && c.tag !== 'disjunction' &&
+      c.tag !== 'conditional' && c.tag !== 'biconditional' &&
+      (expr_has_given(c.left) || expr_has_given(c.right))
+    )
+    if (has_top_level_atomic_given) {
+      const pre_h = guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, false)), e => simplify_real(e, positive_buckets)))
+      const pre_cleared = pre_h.map(c => map_constraint(clear_fractions(c, is_state_var), e => simplify_real(e, positive_buckets)))
+      if (pre_cleared.every(c => constraint_is_homogeneous(c, is_state_var))) {
+        const used_vars = new Set<string>()
+        const collect_used = (e: RealExpr) => {
+          if (e.tag === 'variable' && is_state_var(e.id)) used_vars.add(e.id)
+          else if (e.tag === 'negative') collect_used(e.expr)
+          else if (e.tag === 'plus' || e.tag === 'minus' || e.tag === 'multiply') { collect_used(e.left); collect_used(e.right) }
+          else if (e.tag === 'divide') { collect_used(e.numerator); collect_used(e.denominator) }
+          else if (e.tag === 'power') { collect_used(e.base); collect_used(e.exponent) }
+        }
+        pre_h.forEach(c => map_constraint(c, e => { collect_used(e); return e }))
+        if (used_vars.size > 0) {
+          const unused = all_bucket_vars.filter(v => !zero_buckets.has(v) && !used_vars.has(v))
+          if (unused.length > 0 && unused.every(v => !positive_buckets.has(v))) {
+            unused.forEach(v => zero_buckets.add(v))
+          }
+        }
+      }
+    }
+  }
+
+  const active_vars = all_bucket_vars.filter(v => !zero_buckets.has(v))
   const translated_cs = guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, true)), e => simplify_real(e, positive_buckets)))
   const cleared_cs = translated_cs.map(c => map_constraint(clear_fractions(c, is_state_var), e => simplify_real(e, positive_buckets)))
 
@@ -1489,6 +1541,7 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
   // Sound unsat-only sum-sign case split: decouples sums of >= 2 ratio/conditional
   // terms against a constant (e.g., coherence averages) into independent per-summand
   // branches so Z3 never mixes their denominators or polynomials together.
+  const sum_sign_branch_groups: string[][] = []
   for (const branch_constraints of build_sum_sign_branch_sets(constraints)) {
     const branch_smts: string[] = []
     let all_instant_unsat = true
@@ -1506,6 +1559,7 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
     if (all_instant_unsat) {
       return { instant_unsat: true, attempts: [], fallback_smtlib: states_smtlib, fallback_lift: { kind: 'direct' } }
     }
+    sum_sign_branch_groups.push(branch_smts)
     attempts.push({
       smtlib: branch_smts[0],
       unsat_branches: branch_smts,
@@ -1559,6 +1613,19 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
     if (gen_proj !== undefined) {
       attempts.push({ smtlib: gen_proj.smtlib, strategy: { tactic: 'default' }, ms: 150, lift: gen_proj.lift })
     }
+  }
+
+  // Deeper sum-sign case split (e.g., non-regular coherence theorems), bounded by
+  // a share of remaining time so earlier attempts are never starved.
+  for (const branch_smts of sum_sign_branch_groups) {
+    attempts.push({
+      smtlib: branch_smts[0],
+      unsat_branches: branch_smts,
+      strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } },
+      ms: 9000,
+      remaining_share: 0.25,
+      accept: 'unsat-only',
+    })
   }
 
   // 5. Raw states/vos1 + sound one-sided monotonicity shortcuts.

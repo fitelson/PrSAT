@@ -1001,6 +1001,7 @@ export type SolverAttempt = {
   accept?: AttemptAccept
   lift?: ModelLift
   full_budget?: boolean
+  remaining_share?: number
   /** Sound unsat-only case split: returns UNSAT iff every branch returns UNSAT. */
   unsat_branches?: string[]
 }
@@ -1366,7 +1367,7 @@ export class WrappedSolver {
         }
 
         const started = performance.now()
-        const planned = attempts.reduce((total, step) => total + (step.full_budget ? 0 : step.ms), 0)
+        const planned = attempts.reduce((total, step) => total + (step.full_budget || step.remaining_share !== undefined ? 0 : step.ms), 0)
         const scale = planned === 0 ? 1 : Math.min(1, PORTFOLIO_SHARE * timeout_ms / planned)
         try {
           for (const step of attempts) {
@@ -1375,15 +1376,23 @@ export class WrappedSolver {
             if (remaining <= 0) return { status: 'unknown', reason: 'timeout' }
             const slice_ms = step.full_budget
               ? Math.max(1, Math.round(remaining))
-              : Math.min(Math.max(1, Math.round(remaining)), Math.max(1, Math.round(step.ms * scale)))
+              : step.remaining_share !== undefined
+                ? Math.min(Math.max(1, Math.round(remaining * step.remaining_share)), step.ms)
+                : Math.min(Math.max(1, Math.round(remaining)), Math.max(1, Math.round(step.ms * scale)))
             let result: WrappedSolverResult
             try {
               if (step.unsat_branches !== undefined && step.unsat_branches.length > 0) {
-                const branch_ms = Math.max(1, Math.floor(slice_ms / step.unsat_branches.length))
+                const group_started = performance.now()
                 result = { status: 'unsat' }
-                for (const branch_smt of step.unsat_branches) {
+                for (let bi = 0; bi < step.unsat_branches.length; bi++) {
                   if (abort_signal?.aborted) return { status: 'cancelled' }
-                  const br = await attempt(branch_smt, step.strategy, branch_ms, true, { kind: 'direct' }, 'unsat-only')
+                  const left_ms = slice_ms - (performance.now() - group_started)
+                  if (left_ms <= 0) {
+                    result = { status: 'unknown', reason: 'timeout' }
+                    break
+                  }
+                  const branch_ms = Math.max(1, Math.floor(left_ms / (step.unsat_branches.length - bi)))
+                  const br = await attempt(step.unsat_branches[bi], step.strategy, branch_ms, true, { kind: 'direct' }, 'unsat-only')
                   if (br.status !== 'unsat') {
                     result = br
                     break

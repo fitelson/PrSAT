@@ -370,7 +370,7 @@ describe('structural reductions and exact model lifting', () => {
     expect(simpson_reg.solver_output.status).toBe('unsat')
   })
 
-  test('sum-sign relaxation proves coherence-vs-Shogenji UNSAT with and without K under Regular', async () => {
+  test('sum-sign relaxation proves coherence-vs-Shogenji UNSAT with and without K (regular and non-regular)', async () => {
     const z3 = await init_z3()
     const solver = new WrappedSolver(z3, async () => z3)
     const sum_k =
@@ -396,10 +396,19 @@ describe('structural reductions and exact model lifting', () => {
     const coh_avg_with_k = [coh_with_k[0], `(${sum_k}) / 3 >= 0`, ...coh_with_k.slice(2)]
     const coh_eq_zero_with_k = [coh_with_k[0], `${sum_k} = 0`, ...coh_with_k.slice(2)]
 
-    for (const lines of [coh_with_k, coh_without_k, coh_avg_with_k, coh_eq_zero_with_k]) {
+    for (const [lines, regular] of [
+      [coh_with_k, true],
+      [coh_with_k, false],
+      [coh_without_k, true],
+      [coh_without_k, false],
+      [coh_avg_with_k, true],
+      [coh_avg_with_k, false],
+      [coh_eq_zero_with_k, true],
+      [coh_eq_zero_with_k, false],
+    ] as const) {
       const cs = lines.map((input) => assert_parse_constraint(input))
       const tt = new TruthTable(variables_in_constraints(cs))
-      const res = await pr_sat_wrapped(solver, tt, cs, { regular: true, timeout_ms: 15_000 })
+      const res = await pr_sat_wrapped(solver, tt, cs, { regular, timeout_ms: 15_000 })
       expect(res.solver_output.status).toBe('unsat')
     }
   }, 60_000)
