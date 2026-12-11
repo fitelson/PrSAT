@@ -167,4 +167,39 @@ describe('TwistPrSAT (LET_K+) base-6 structural reductions and exact lifting', (
       }
     }
   }, 180_000)
+
+  test('sum-sign relaxation proves UNSAT and preserves exact LET_K+ SAT models on ratio sums', async () => {
+    const z3 = await init_z3()
+    const solver = new WrappedSolver(z3, async () => z3)
+
+    const unsat_cases = [
+      ['Pr(A | B) + Pr(B | C) + Pr(C | A) > 3'],
+      [
+        '(Pr(A | B) - Pr(A | ~B)) / (Pr(A | B) + Pr(A | ~B)) + (Pr(C | D) - Pr(C | ~D)) / (Pr(C | D) + Pr(C | ~D)) > 0',
+        'Pr(A | B) <= Pr(A | ~B)',
+        'Pr(C | D) <= Pr(C | ~D)',
+      ],
+    ]
+    for (const inputs of unsat_cases) {
+      const cs = inputs.map(assert_parse_constraint)
+      const tt = new LETKTruthTable(variables_in_constraints(cs))
+      const res = await letk_sat_wrapped(solver, tt, cs, { regular: true, timeout_ms: 15_000 })
+      expect(res.solver_output.status).toBe('unsat')
+    }
+
+    const sat_cases = [
+      ['Pr(A | B) + Pr(B | C) + Pr(C | A) > 2'],
+      [
+        '(Pr(A | B) - Pr(A | ~B)) / (Pr(A | B) + Pr(A | ~B)) + (Pr(C | D) - Pr(C | ~D)) / (Pr(C | D) + Pr(C | ~D)) > 1/4',
+        'Pr(C | D) < Pr(C | ~D)',
+      ],
+    ]
+    for (const inputs of sat_cases) {
+      const cs = inputs.map(assert_parse_constraint)
+      const tt = new LETKTruthTable(variables_in_constraints(cs))
+      const res = await letk_sat_wrapped(solver, tt, cs, { regular: true, timeout_ms: 15_000 })
+      expect(res.solver_output.status).toBe('sat')
+      expect(await holds_in_letk_model(tt, inputs, res.solver_output, true)).toBe(true)
+    }
+  }, 60_000)
 })

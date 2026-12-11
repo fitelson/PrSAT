@@ -997,11 +997,15 @@ const BACKSTOP_MS = 200
 
 export type SolverAttempt = {
   smtlib: string
+  // Optional list of independent branch SMT-LIB inputs for an `unsat-only` case
+  // split: the attempt returns `unsat` iff every branch returns `unsat`.
+  unsat_branches?: string[]
   strategy: SolverStrategy
   ms: number
   accept?: AttemptAccept
   lift?: ModelLift
   full_budget?: boolean
+  remaining_share?: number
 }
 
 type SolverOptions2 = {
@@ -1320,7 +1324,7 @@ export class WrappedSolver {
         }
 
         const started = performance.now()
-        const planned = attempts.reduce((total, step) => total + (step.full_budget ? 0 : step.ms), 0)
+        const planned = attempts.reduce((total, step) => total + (step.full_budget || step.remaining_share !== undefined ? 0 : step.ms), 0)
         const scale = planned === 0 ? 1 : Math.min(1, PORTFOLIO_SHARE * timeout_ms / planned)
         try {
           for (const step of attempts) {
@@ -1329,10 +1333,31 @@ export class WrappedSolver {
             if (remaining <= 0) return { status: 'unknown', reason: 'timeout' }
             const slice_ms = step.full_budget
               ? Math.max(1, Math.round(remaining))
-              : Math.min(Math.max(1, Math.round(remaining)), Math.max(1, Math.round(step.ms * scale)))
+              : step.remaining_share !== undefined
+                ? Math.min(Math.max(1, Math.round(remaining * step.remaining_share)), step.ms)
+                : Math.min(Math.max(1, Math.round(remaining)), Math.max(1, Math.round(step.ms * scale)))
             let result: WrappedSolverResult
             try {
-              result = await attempt(step.smtlib, step.strategy, slice_ms, !step.full_budget, step.lift ?? { kind: 'direct' }, step.accept ?? 'both')
+              if (step.unsat_branches !== undefined && step.unsat_branches.length > 0) {
+                const group_started = performance.now()
+                result = { status: 'unsat' }
+                for (let bi = 0; bi < step.unsat_branches.length; bi++) {
+                  if (abort_signal?.aborted) return { status: 'cancelled' }
+                  const left_ms = slice_ms - (performance.now() - group_started)
+                  if (left_ms <= 0) {
+                    result = { status: 'unknown', reason: 'timeout' }
+                    break
+                  }
+                  const branch_ms = Math.max(1, Math.floor(left_ms / (step.unsat_branches.length - bi)))
+                  const br = await attempt(step.unsat_branches[bi], step.strategy, branch_ms, true, { kind: 'direct' }, 'unsat-only')
+                  if (br.status !== 'unsat') {
+                    result = br
+                    break
+                  }
+                }
+              } else {
+                result = await attempt(step.smtlib, step.strategy, slice_ms, !step.full_budget, step.lift ?? { kind: 'direct' }, step.accept ?? 'both')
+              }
             } catch (error) {
               console.error('Skipping a solver attempt', error)
               continue
