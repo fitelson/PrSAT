@@ -792,6 +792,25 @@ test('the Regular four-root model answers conditional queries and marks bounded 
   await eval_input(page).fill('Pr(A | C <-> D)')
   await expect(eval_output(page)).toContainText('≈0.7071')
   await expect(eval_output(page).locator('msqrt')).toHaveText('2')
+  // Neither side of the arrow gets its own scrollbar. Chromium can
+  // report overflow for ordinary MathML glyphs, including ⊤ and ⊥.
+  for (const [op, symbol] of [['>', '⊤'], ['<', '⊥']]) {
+    await eval_input(page).fill(`Pr(A | C <-> D) ${op} 1/2`)
+    await expect(eval_output(page)).toContainText(symbol)
+    const layout = await eval_output(page).evaluate(node => {
+      const [formula, result] = node.querySelectorAll('.evaluation-result > math')
+      const row = node.closest('.single-input')!
+      return {
+        overflow: [formula, result].map(el => getComputedStyle(el).overflowY),
+        rowOverflow: getComputedStyle(row).overflowY,
+        gap: result.getBoundingClientRect().left - formula.getBoundingClientRect().right,
+      }
+    })
+    expect(layout.overflow).toEqual(['visible', 'visible'])
+    expect(layout.rowOverflow).toBe('hidden')
+    expect(layout.gap).toBeGreaterThanOrEqual(0)
+    expect(layout.gap).toBeLessThan(10)
+  }
   await eval_input(page).fill('Pr(A | A <-> (C & D))')
   await expect(eval_output(page)).toContainText('0.3293', { timeout: 8000 })
   await expect(eval_output(page)).toContainText('≈')

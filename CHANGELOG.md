@@ -4,6 +4,11 @@
 > branch `prsat-3.0` of `fitelson/PrSAT` and deployed to
 > https://fitelson.org/PrSAT/dist/.
 
+## 2026-12-15 (Evaluate model spacing)
+
+- Keep the formula, arrow and result together without individual scrollbars.
+  A long expression can still scroll horizontally within its row.
+
 ## 2026-12-15 (conditional queries and bounded evaluation)
 
 - Project away irrelevant independent components in the lifted model.
