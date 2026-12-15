@@ -1,3 +1,4 @@
+import { bounded_evaluation, definitely_positive, remember_root_bounds } from './model_bounds'
 import { rational_to_decimal_text } from './model_numbers'
 import { Arith, Bool, Context, Expr, init, Model, Tactic, Z3HighLevel, Z3LowLevel } from "z3-solver"
 import { match_s, S, spv, clause, s_to_string, default_clause } from "./s"
@@ -148,6 +149,7 @@ export type FancyEvaluatorOutput =
   | { tag: 'undeclared-vars', variables: VariableLists }
   | { tag: 'div0' }
   | { tag: 'result', result: ModelAssignmentOutput }
+  | { tag: 'approximation', decimal: string }
   // `undefined_terms` is set when some term of the constraint is undefined in
   // the model (a zero denominator), which is what decided or affected `result`.
   | { tag: 'bool-result', result: boolean, undefined_terms?: true }
@@ -268,6 +270,37 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
   }
 }
 
+// Replace a conditional by its marginal only when the actual model
+// certifies independence and the conditioning event has positive mass.
+// Do this before forming denominator guards so even the guards avoid
+// high-degree sums. No change is made to the input used for solving.
+const simplify_conditionals = (
+  tt: TruthTable, input: ConstraintOrRealExpr,
+  independent: (event: number[], given: number[]) => boolean,
+): ConstraintOrRealExpr => {
+  const real = (e: RealExpr): RealExpr => {
+    switch (e.tag) {
+      case 'given_probability':
+        return independent(tt.compute_dnf(e.arg), tt.compute_dnf(e.given)) ? { tag: 'probability', arg: e.arg } : e
+      case 'negative': return { ...e, expr: real(e.expr) }
+      case 'power': return { ...e, base: real(e.base) }
+      case 'divide': return { ...e, numerator: real(e.numerator), denominator: real(e.denominator) }
+      case 'plus': case 'minus': case 'multiply': return { ...e, left: real(e.left), right: real(e.right) }
+      default: return e
+    }
+  }
+  const constraint = (c: Constraint): Constraint => {
+    switch (c.tag) {
+      case 'negation': return { ...c, constraint: constraint(c.constraint) }
+      case 'biconditional': case 'conditional': case 'conjunction': case 'disjunction':
+        return { ...c, left: constraint(c.left), right: constraint(c.right) }
+      default: return { ...c, left: real(c.left), right: real(c.right) }
+    }
+  }
+  return input.tag === 'constraint' ? { ...input, constraint: constraint(input.constraint) }
+    : { ...input, real_expr: real(input.real_expr) }
+}
+
 const evaluate_in_model = async <CtxKey extends string>(
   ctx: Context<CtxKey>,
   model: Model<CtxKey>,
@@ -281,6 +314,7 @@ const evaluate_in_model = async <CtxKey extends string>(
   // An interrupt left pending (see interrupt_z3) would make the synchronous
   // `model.eval` below fail with "canceled".
   await clear_pending_interrupt(ctx, guard)
+  if (state_values?.independent) c_or_re = simplify_conditionals(tt, c_or_re, state_values.independent)
   const values = values_of_model(model)
   const constant = (name: string): Arith<CtxKey> => {
     let value = values.constants.get(name) as Arith<CtxKey> | undefined
@@ -802,15 +836,20 @@ const read_assignment = <C extends string>(value: Expr<C>, api?: Z3LowLevel['Z3'
   if (result.tag !== 'generic-root-obj' || result.degree <= 2 || !api) return result
   const ctx = value.ctx.ptr
   if (!api.is_algebraic_number(ctx, value.ast)) return result
-  const format = (bound: typeof value.ast) => {
-    // Copy each borrowed numeral immediately, before the next Z3 call.
-    const [n, d = '1'] = api.get_numeral_string(ctx, bound).split('/')
+  const format = (bound: string) => {
+    const [n, d = '1'] = bound.split('/')
     return rational_to_decimal_text(BigInt(n), BigInt(d))
   }
-  for (const precision of [12, 32, 80]) {
-    const lo = format(api.get_algebraic_number_lower(ctx, value.ast, precision))
-    const hi = format(api.get_algebraic_number_upper(ctx, value.ast, precision))
-    if (lo === hi) return { ...result, decimal: lo }
+  for (const precision of [24, 48, 80]) {
+    // Copy each borrowed numeral immediately, before the next Z3 call.
+    const lo = api.get_numeral_string(ctx, api.get_algebraic_number_lower(ctx, value.ast, precision))
+    const hi = api.get_numeral_string(ctx, api.get_algebraic_number_upper(ctx, value.ast, precision))
+    const decimal = format(lo)
+    if (decimal === format(hi)) {
+      result.decimal = decimal
+      remember_root_bounds(result, lo, hi)
+      return result
+    }
   }
   return result
 }
@@ -1036,22 +1075,67 @@ export const model_satisfies_constraints = (
 // A clique's normalized bucket masses are exact marginals of the lifted
 // model, even with repeated assignments outside the clique. A requested
 // event is a union of buckets precisely when it contains every full-table
-// row of each bucket it meets. Otherwise keep the usual state-by-state sum.
+// row of each bucket it meets. Otherwise try the product decomposition.
 type StateValues<C extends string> = ReadonlyMap<number, Arith<C>> & {
+  independent?: (event: number[], given: number[]) => boolean
   marginal?: (indices: readonly number[]) => Arith<C> | undefined
 }
 
-const clique_marginal = <C extends string>(
+const clique_queries = <C extends string>(
   ctx: Context<C>,
-  cliques: Extract<ModelLift, { kind: 'reduced' }>['cliques'],
+  lift: Extract<ModelLift, { kind: 'reduced' }>,
   probabilities: Arith<C>[][],
-): NonNullable<StateValues<C>['marginal']> => {
+  cells: Record<number, ModelAssignmentOutput>,
+): Pick<StateValues<C>, 'marginal' | 'independent'> => {
+  const { cliques } = lift
+  const disjoint = cliques.length > 1 && lift.separators.every(sep => sep.sep_buckets.length === 1)
   const sizes = cliques.map(({state_to_bucket, bucket_sizes}) => {
     const counts = bucket_sizes.map(() => 0)
     for (const bucket of state_to_bucket) counts[bucket]++
     return counts
   })
-  return indices => {
+  // The lift is a product across disjoint cliques, even if the original
+  // constraints did not require independence. A shared separator rules out
+  // this argument. Project away every irrelevant coordinate of the event.
+  const project = (indices: readonly number[]) => {
+    if (!disjoint || indices.length === 0) return undefined
+    const selected = new Map<string, { tuple: number[], count: number }>()
+    for (const state of indices) {
+      const tuple = cliques.map(c => c.state_to_bucket[state])
+      const key = tuple.join(',')
+      const entry = selected.get(key)
+      if (entry) entry.count++
+      else selected.set(key, { tuple, count: 1 })
+    }
+    // A proper subset of a merged cell still needs the original rows.
+    for (const { tuple, count } of selected.values()) {
+      if (count !== tuple.reduce((n, b, i) => n * cliques[i].bucket_sizes[b], 1)) return undefined
+    }
+    let tuples = [...selected.values()].map(t => t.tuple)
+    const keep = new Set(cliques.keys())
+    for (const i of cliques.keys()) {
+      const projection = new Map<string, number[]>()
+      for (const tuple of tuples) {
+        const key = tuple.filter((_, j) => j !== i && keep.has(j)).join(',')
+        projection.set(key, tuple)
+      }
+      // The projection has full fibers iff every remaining assignment
+      // occurs with all buckets of clique i. Their probabilities sum to 1.
+      if (projection.size * probabilities[i].length === tuples.length) {
+        keep.delete(i)
+        tuples = [...projection.values()]
+      }
+    }
+    return { keep, tuples }
+  }
+
+  const independent = (event: number[], given: number[]): boolean => {
+    if (!disjoint || !given.some(i => definitely_positive(cells[i]))) return false
+    const x = project(event), y = project(given)
+    return !!x && !!y && [...x.keep].every(i => !y.keep.has(i))
+  }
+
+  const marginal = (indices: readonly number[]) => {
     if (new Set(indices).size !== indices.length) return undefined
     for (const [i, clique] of cliques.entries()) {
       const hits = new Map<number, number>()
@@ -1066,8 +1150,25 @@ const clique_marginal = <C extends string>(
       // Use this shortcut only when it actually shrinks the sum.
       if (terms.length < indices.length) return ctx.Sum(terms[0], ...terms.slice(1))
     }
-    return undefined
+    if (indices.length < 2) return undefined
+    const projected = project(indices)
+    if (!projected) return undefined
+    const { tuples, keep } = projected
+    if (tuples.length >= indices.length) return undefined
+    const product = (terms: Arith<C>[]) => terms.length === 0 ? ctx.Real.val(1)
+      : terms.length === 1 ? terms[0] : ctx.Product(terms[0], ...terms.slice(1))
+    const common: Arith<C>[] = []
+    for (const i of keep) {
+      if (tuples.every(t => t[i] === tuples[0][i])) {
+        common.push(probabilities[i][tuples[0][i]])
+        keep.delete(i)
+      }
+    }
+    if (keep.size === 0) return product(common)
+    const terms = tuples.map(tuple => product([...keep].map(i => probabilities[i][tuple[i]])))
+    return product([...common, ctx.Sum(terms[0], ...terms.slice(1))])
   }
+  return { marginal, independent }
 }
 
 const lift_reduced_model = async <CtxKey extends string>(
@@ -1177,7 +1278,7 @@ const lift_reduced_model = async <CtxKey extends string>(
 
   // Avoid adding dozens of high-degree algebraic state values to recover
   // a marginal we already have. Rational sums need no extra index.
-  const marginal = clique_marginal(ctx, lift.cliques, bucket_probs)
+  const queries = clique_queries(ctx, lift, bucket_probs, state_assignments)
 
   // 5. General exact algebraic path (handles root-obj irrationals cleanly, cached per bucket tuple).
   const is_zero_arith = (a: Arith<CtxKey>): boolean => {
@@ -1223,7 +1324,7 @@ const lift_reduced_model = async <CtxKey extends string>(
     state_assignments[i] = entry.assign
     state_values.set(i, entry.arith)
   }
-  return { state_assignments, state_values: Object.assign(state_values, { marginal }) }
+  return { state_assignments, state_values: Object.assign(state_values, queries) }
 }
 
 // Where the evaluator gets the value of a state or of a real variable. Without
@@ -1636,6 +1737,13 @@ export const pr_sat_wrapped = async (
         ...result,
         state_assignments,
         variable_assignments,
+        async evaluate(table, input, opts) {
+          const exact = await result.evaluate(table, input, opts)
+          if (exact.tag !== 'not-evaluated' || exact.reason === 'unavailable' || opts?.keep_unevaluated || table !== tt) return exact
+          if (!free_sentence_variables_in_constraint_or_real_expr(input, new LetterSet(), new LetterSet([...tt.letters()])).is_empty()) return exact
+          if ([...free_real_variables_in_constraint_or_real_expr(input, new Set())].some(id => !tt.variables.real.includes(id))) return exact
+          return bounded_evaluation(table, input, state_assignments, variable_assignments) ?? exact
+        },
       }
     }
   } else {

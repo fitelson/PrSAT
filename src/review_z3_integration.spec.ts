@@ -464,8 +464,9 @@ describe('evaluating in a model', () => {
     const { value, blocked_ms } = await longest_block(() => output.evaluate(tt, parse('Pr(A v B)'), { limit_ms: 300 }))
     expect(blocked_ms).toBeLessThan(1000)
     expect(performance.now() - start).toBeLessThan(300 + LATE_MS)
-    // A plain statement that the exact value was not found in time.
-    expect(value).toEqual({ tag: 'not-evaluated', reason: 'timeout', message: 'could not be evaluated exactly within 0.3 seconds' })
+    // The deadline still applies, but the interval certifies the decimal.
+    const union = 1 - (1 - Math.pow(1/2, 1/6)) * (1 - Math.pow(1/3, 1/6))
+    expect(value).toEqual({ tag: 'approximation', decimal: union.toFixed(4) })
     expect(z3_integration.EVALUATE_LIMIT_MS).toBe(2000)
     // What can be evaluated quickly still is, and exactly, after a time-out.
     expect(await output.evaluate(tt, parse('Pr(A)^6 = 1/2'))).toEqual({ tag: 'bool-result', result: true })
@@ -499,6 +500,36 @@ describe('evaluating in a model', () => {
     const single = await output.evaluate(tt, parse('Pr(A & B & C & D)'))
     expect(single).toEqual({ tag: 'result', result: { tag: 'generic-root-obj', degree: 2, coefficients: [210, 0, -1], index: 2 } })
   }, 60_000)
+
+  test.each([false, true])('conditional queries use this model’s factorization (Regular %s)', async regular => {
+    const solver = new WrappedSolver(await real_z3(), real_z3)
+    const { tt, output } = await solve(solver, ['Pr(A)^2 = 1/2', 'Pr(B)^2 = 1/3', 'Pr(C)^2 = 1/5', 'Pr(D)^2 = 1/7'], { regular })
+    if (output.status !== 'sat') throw new Error(output.status)
+    const evaluate = (line: string) => output.evaluate(tt, parse(line), { limit_ms: 500 })
+    for (const line of ['Pr(A | C <-> D)', 'Pr(A | B <-> (C & D))', 'Pr(A | C v ~D)']) {
+      expect(await evaluate(line), line).toEqual({tag: 'result', result: { tag: 'generic-root-obj', degree: 2, coefficients: [2, 0, -1], index: 2 }})
+      expect(await evaluate(line + ' = Pr(A)'), line).toEqual({ tag: 'bool-result', result: true })
+    }
+    expect(await evaluate('Pr(C <-> D)')).toMatchObject({ tag: 'result', result: { decimal: '0.5129' } })
+    expect(await evaluate('Pr(A <-> B | C <-> D)')).toMatchObject({ tag: 'result', result: { decimal: '0.5320' } })
+    expect(await evaluate('Pr(A | A) = 1')).toEqual({ tag: 'bool-result', result: true })
+    expect(await evaluate('Pr(A | C & ~C)')).toEqual({ tag: 'div0' })
+    expect(await evaluate('Pr(A | C & ~C) = Pr(A)')).toMatchObject({ tag: 'bool-result', result: false, undefined_terms: true })
+    const overlap = await evaluate('Pr(A | A <-> (C & D))')
+    const a = Math.sqrt(1/2), cd = Math.sqrt(1/35)
+    const expected = a*cd / (a*cd + (1-a)*(1-cd))
+    expect(overlap.tag === 'result' && overlap.result.tag === 'generic-root-obj' ? overlap.result.decimal :
+      overlap.tag === 'approximation' ? overlap.decimal : undefined).toBe(expected.toFixed(4))
+  })
+
+  test('zero-mass and correlated events cannot be cancelled', async () => {
+    const solver = new WrappedSolver(await real_z3(), real_z3)
+    const { tt, output } = await solve(solver, ['Pr(A)^2 = 1/2', 'Pr(B) = 0', 'Pr(C | A) = 1/4', 'Pr(C | ~A) = 3/4'])
+    if (output.status !== 'sat') throw new Error(output.status)
+    expect(await output.evaluate(tt, parse('Pr(A | B)'))).toEqual({ tag: 'div0' })
+    expect(await output.evaluate(tt, parse('Pr(C | A) = 1/4'))).toEqual({ tag: 'bool-result', result: true })
+    expect(await output.evaluate(tt, parse('Pr(C | A) = Pr(C)'))).toEqual({ tag: 'bool-result', result: false })
+  })
 
   test('a partial bucket still uses individual rows and a shared marginal is counted once', async () => {
     const solver = new WrappedSolver(await real_z3(), real_z3)
@@ -536,8 +567,10 @@ describe('evaluating in a model', () => {
     const undecided = { tag: 'not-evaluated', reason: 'undecided', message: 'could not be evaluated exactly (Z3 left it undecided)' }
     expect(await output.evaluate(tt, parse('Pr(A)^65 = 1/2'))).toEqual(undecided)
     expect(await output.evaluate(tt, parse('~(Pr(A)^65 = 1/2)'))).toEqual(undecided)
-    expect(await output.evaluate(tt, parse('1 / (Pr(A) * Pr(A)) > 0'))).toEqual(undecided)
-    expect(await output.evaluate(tt, parse('Pr(~A)'))).toEqual(undecided)
+    // The narrow interval settles a strict inequality and a rounded
+    // complement, even though the equality above is still undecided.
+    expect(await output.evaluate(tt, parse('1 / (Pr(A) * Pr(A)) > 0'))).toEqual({ tag: 'bool-result', result: true })
+    expect(await output.evaluate(tt, parse('Pr(~A)'))).toEqual({ tag: 'approximation', decimal: '0.0106' })
     // What Z3 does settle is still answered.
     expect(await output.evaluate(tt, parse('Pr(A) > 0'))).toEqual({ tag: 'bool-result', result: true })
     expect(await output.evaluate(tt, parse('Pr(A)'))).toMatchObject({ tag: 'result', result: { tag: 'generic-root-obj', degree: 65, index: 1 } })
@@ -621,7 +654,7 @@ describe('evaluating in a model', () => {
     expect(await within(5000, output.evaluate(tt, parse('Pr(A) > 1/3')))).toEqual({ tag: 'bool-result', result: true })
   }, 60_000)
 
-  test('an evaluation that cannot start within its limit, because Z3 is still busy, says so as a time limit', async () => {
+  test('an evaluation queued behind a stalled call can still use the saved model', async () => {
     const z3 = await real_z3()
     const solver = new WrappedSolver(z3, async () => z3)
     const { tt, output } = await solve(solver, ['Pr(A) = 1/2'])
@@ -629,7 +662,7 @@ describe('evaluating in a model', () => {
     if (output.status !== 'sat') return
     call_in_flight(solver, new Promise(() => {}))
     const start = performance.now()
-    expect(await within(5000, output.evaluate(tt, parse('Pr(A)'), { limit_ms: 200 }))).toEqual({ tag: 'not-evaluated', reason: 'timeout', message: 'could not be evaluated exactly within 0.2 seconds' })
+    expect(await within(5000, output.evaluate(tt, parse('Pr(A)'), { limit_ms: 200 }))).toEqual({ tag: 'approximation', decimal: '0.5000' })
     expect(performance.now() - start).toBeGreaterThanOrEqual(190)
   }, 60_000)
 

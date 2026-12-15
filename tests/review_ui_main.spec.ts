@@ -783,3 +783,18 @@ test('the full Evaluate message wraps on a narrow screen', async ({ page }) => {
   })
   expect(visible).toBe(true)
 })
+
+test('the Regular four-root model answers conditional queries and marks bounded decimals', async ({ page }) => {
+  await to_load(page)
+  await regular_box(page).check()
+  await set_constraints(page, ['Pr(A)^2 = 1/2', 'Pr(B)^2 = 1/3', 'Pr(C)^2 = 1/5', 'Pr(D)^2 = 1/7'])
+  await solve(page, Constants.SAT)
+  await eval_input(page).fill('Pr(A | C <-> D)')
+  await expect(eval_output(page)).toContainText('≈0.7071')
+  await expect(eval_output(page).locator('msqrt')).toHaveText('2')
+  await eval_input(page).fill('Pr(A | A <-> (C & D))')
+  await expect(eval_output(page)).toContainText('0.3293', { timeout: 8000 })
+  await expect(eval_output(page)).toContainText('≈')
+  await eval_input(page).fill('Pr(A | C & ~C)')
+  await expect(eval_output(page)).toContainText(Constants.DIV0)
+})

@@ -320,6 +320,9 @@ const model_assignment_to_decimal_text = (ma: ModelAssignmentOutput): string | u
 }
 
 const fancy_evaluator_result_to_display = (output: FancyEvaluatorOutput, decimals: boolean = false): Node => {
+  if (output.tag === 'approximation') {
+    return el('span', { class: 'verified-decimal', title: 'Rounded from verified bounds on the model value' }, `≈ ${output.decimal}`)
+  }
   if (output.tag === 'result') {
     // Higher roots already show a decimal with the exact form available.
     if (decimals && !(output.result.tag === 'generic-root-obj' && output.result.degree > 2)) {

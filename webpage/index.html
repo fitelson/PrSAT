@@ -599,6 +599,13 @@
                 <code>Pr(X | Y) &gt;= Pr(X)</code> to compute its truth-value on the model. You can also load 
                 expressions from a file or use batch input for multiple evaluations.
             </p>
+            <p>
+                Evaluate uses the exact model. If exact simplification exceeds two seconds or
+                leaves an expression unresolved, PrSAT tries to bound its value. It displays a
+                decimal marked ≈ only when both bounds round to the same value. A comparison
+                requires a definite answer from the exact values or their bounds. Matching
+                decimal displays alone never establish equality.
+            </p>
             
             <h3>Import/Export</h3>
             <ul>

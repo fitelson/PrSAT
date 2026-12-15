@@ -4,6 +4,18 @@
 > branch `prsat-3.0` of `fitelson/PrSAT` and deployed to
 > https://fitelson.org/PrSAT/dist/.
 
+## 2026-12-15 (conditional queries and bounded evaluation)
+
+- Project away irrelevant independent components in the lifted model.
+  Evaluate can use a marginal for a conditional when the events depend
+  on disjoint components and the conditioning event has positive mass.
+  This covers `Pr(A | C <-> D)` in the four-square-root example.
+- If exact evaluation runs out of time or leaves an expression undecided,
+  compute an enclosing interval using outward rounding. Show a decimal
+  only when both endpoints agree at the displayed precision. Answer
+  comparisons only when the bounds prove the result. A denominator
+  interval containing zero prevents a numerical answer.
+
 ## 2026-12-15 (exact evaluation of marginals and compact root display)
 
 - Evaluate model reuses exact probabilities from the reduced model when the
