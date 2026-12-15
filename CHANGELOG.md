@@ -70,6 +70,9 @@ Fixes for the findings of the 15 December 2026 review of the released app.
   a longer reduced attempt have separate budgets. The final fallback uses
   the classic input with Z3's default solver. Cached tactics are separated
   by parameter set so one strategy cannot change another's variable order.
+  The single-clique projective attempt and the Regular witness search on
+  reduced terms have more time within the same short-attempt budget. This
+  covers the Simpson bounds and five-way independence on slower machines.
 - When exact rational arithmetic disproves a lifted model, the solver
   discards it and goes directly to the classic input. This check can be
   inconclusive, for example with algebraic numbers.

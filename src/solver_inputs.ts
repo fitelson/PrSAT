@@ -1819,9 +1819,9 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
 
   const attempts: PlannedAttempt[] = []
   // A short attempt is added only if Z3 can read its input in a fraction of its time.
-  const add = (attempt: PlannedAttempt) => {
+  const add = (attempt: PlannedAttempt, read_budget_ms = attempt.ms) => {
     const chars = (attempt.unsat_branches ?? [attempt.smtlib]).reduce((total, text) => total + text.length, 0)
-    if (chars <= attempt.ms * INPUT_CHARS_PER_MS) attempts.push(attempt)
+    if (chars <= read_budget_ms * INPUT_CHARS_PER_MS) attempts.push(attempt)
   }
   const structural_shrink = red !== undefined && (red.clique_count > 1 || red.bucket_count < red.original_states)
   const shrank = red !== undefined && red.active_count < red.original_states
@@ -1886,8 +1886,10 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
     add({ smtlib: red.smt_cleared(), strategy: { tactic: 'pre-nlsat', params: { lws: false } }, ms: 250, lift: red.lift_standard })
     add({ smtlib: red.smt_cleared(), strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 250, lift: red.lift_standard })
   } else if (red?.smt_proj !== undefined && red.lift_proj !== undefined) {
-    // Strictly homogeneous single-clique problem (e.g. Wason KO, Simpson s/l bounds).
-    add({ smtlib: red.smt_proj, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 100, lift: red.lift_proj })
+    // A homogeneous problem can hinge on this one attempt (Simpson bounds).
+    // Give it extra weight within the short-attempt budget, keeping the
+    // original size cap so we never send a larger input on that account.
+    add({ smtlib: red.smt_proj, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 400, lift: red.lift_proj }, 100)
   }
 
   // 3. Fast term-coordinate slices.
@@ -1945,7 +1947,11 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
   } else {
     const reg_terms = terms_input(true, 'terms')
     if (reg_terms !== undefined) {
-      add({ ...reg_terms, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 250, accept: 'sat-only' })
+      // The strict reduced problem can be much easier than the original
+      // (e.g. five-way independence plus unrelated events). Preserve its
+      // chance to finish on slower machines and keep the same input cap.
+      const ms = structural_shrink ? 700 : 250
+      add({ ...reg_terms, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 2 } }, ms, accept: 'sat-only' }, 250)
     }
   }
 
