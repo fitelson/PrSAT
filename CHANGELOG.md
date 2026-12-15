@@ -4,6 +4,12 @@
 > branch `prsat-3.0` of `fitelson/PrSAT` and deployed to
 > https://fitelson.org/PrSAT/dist/.
 
+## 2026-12-15 (expanding Evaluate input)
+
+- The Evaluate model input now reserves the full width of the expression
+  for text. It grows as you type or paste and shrinks when you shorten the
+  expression. Its padding and border fit within the available row width.
+
 ## 2026-12-15 (Evaluate model spacing)
 
 - Keep the formula, arrow and result together without individual scrollbars.

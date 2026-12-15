@@ -817,3 +817,37 @@ test('the Regular four-root model answers conditional queries and marks bounded 
   await eval_input(page).fill('Pr(A | C & ~C)')
   await expect(eval_output(page)).toContainText(Constants.DIV0)
 })
+
+test('Evaluate input grows and shrinks without hiding the start of the expression', async ({ page }) => {
+  await to_load(page)
+  await set_constraints(page, ['Pr(A)^2 = 1/2', 'Pr(B)^2 = 1/3', 'Pr(C)^2 = 1/5', 'Pr(D)^2 = 1/7'])
+  await solve(page, Constants.SAT)
+  const field = eval_input(page)
+  const checkFit = async () => {
+    await field.press('End')
+    const size = await field.evaluate(input => ({
+      hidden: input.scrollWidth - input.clientWidth,
+      left: input.scrollLeft,
+      width: input.clientWidth,
+      right: input.getBoundingClientRect().right,
+    }))
+    expect(size.hidden).toBeLessThanOrEqual(1)
+    expect(size.left).toBeLessThanOrEqual(1)
+    expect(size.right).toBeLessThanOrEqual(page.viewportSize()!.width)
+    return size.width
+  }
+  const short = await checkFit()
+  const comparison = 'Pr(A | C <-> D)>1/2'
+  await field.pressSequentially(comparison)
+  await expect(eval_output(page)).toContainText('⊤')
+  const medium = await checkFit()
+  expect(medium).toBeGreaterThan(short)
+  await field.fill(comparison + ' & Pr(A | B <-> C) > 1/3')
+  expect(await checkFit()).toBeGreaterThan(medium)
+  await field.fill('Pr(A)')
+  expect(await checkFit()).toBe(short)
+  await page.setViewportSize({ width: 375, height: 812 })
+  await field.fill(comparison)
+  await expect(eval_output(page)).toContainText('⊤')
+  await checkFit()
+})

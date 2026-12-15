@@ -377,10 +377,17 @@ input::file-selector-button:hover {
 .model-evaluators .generic-input-block > div,
 .model-evaluators .batch-input,
 .model-evaluators .batch-input textarea,
-.model-evaluators .single-input,
-.model-evaluators .single-input input.text {
+.model-evaluators .single-input {
   box-sizing: border-box;
   max-width: 100%;
+}
+
+/* The row sets the input width in ch as its text changes. Reserve all
+   of that width for text, then allow for padding, border and row gap
+   when the field reaches the edge of the evaluator. */
+.model-evaluators .single-input input.text {
+  box-sizing: content-box;
+  max-width: calc(100% - 1em - 2px - 0.5rem);
 }
 
 /* Scroll only the complete row, never the individual math elements.
