@@ -1,49 +1,5 @@
-// Unit tests for the exact number display helpers of text_to_display.ts
-// (15 December 2026 code review: the integer square root that froze the page,
-// and the decimal approximations that were wrong, NaN or Infinity).
-//
-// text_to_display.ts builds the page when it is imported, so it cannot be
-// imported here. Its exact-number helpers are a self-contained stretch of
-// pure BigInt functions between two marker comments; that stretch of the
-// shipped source is compiled on its own and tested.
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-import * as ts from 'typescript'
 import { describe, expect, test } from 'vitest'
-
-type SimplifiedQuadratic = {
-  numeratorConstant: bigint
-  numeratorSqrtCoeff: bigint
-  squareFree: bigint
-  denominator: bigint
-  decimalText: string
-}
-
-type Helpers = {
-  integer_sqrt: (n: bigint) => bigint
-  rational_to_decimal_text: (n: bigint, d: bigint) => string
-  negate_decimal_text: (text: string) => string
-  quadratic_decimal_text: (constant: bigint, sqrt_coeff: bigint, radicand: bigint, denominator: bigint) => string
-  simplifyQuadraticRoot: (a: bigint, b: bigint, c: bigint, index: number) => SimplifiedQuadratic
-}
-
-const load_helpers = (): Helpers => {
-  const source = readFileSync(fileURLToPath(new URL('./text_to_display.ts', import.meta.url)), 'utf8')
-  const start = source.indexOf('// --- exact number helpers ---')
-  const end = source.indexOf('// --- end of exact number helpers ---')
-  if (start < 0 || end < start) {
-    throw new Error('The exact number helpers of text_to_display.ts are not between their two marker comments.')
-  }
-  const names = ['integer_sqrt', 'rational_to_decimal_text', 'negate_decimal_text', 'quadratic_decimal_text', 'simplifyQuadraticRoot']
-  const compiled = ts.transpileModule(`${source.slice(start, end)}\nexport { ${names.join(', ')} }\n`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
-  }).outputText
-  const module = { exports: {} as Helpers }
-  new Function('module', 'exports', compiled)(module, module.exports)
-  return module.exports
-}
-
-const { integer_sqrt, rational_to_decimal_text, negate_decimal_text, quadratic_decimal_text, simplifyQuadraticRoot } = load_helpers()
+import { integer_sqrt, rational_to_decimal_text, negate_decimal_text, quadratic_decimal_text, simplifyQuadraticRoot } from './model_numbers'
 
 describe('integer_sqrt', () => {
   test('small values exhaustively', () => {

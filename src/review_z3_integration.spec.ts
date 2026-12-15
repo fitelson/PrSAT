@@ -481,11 +481,44 @@ describe('evaluating in a model', () => {
     if (output.status !== 'sat') return
     const { value, blocked_ms } = await within(10_000, longest_block(() => output.evaluate(tt, parse('Pr(A)'), { limit_ms: 500 })))
     expect(blocked_ms).toBeLessThan(400)
-    // The exact value takes minutes.
-    expect(value).toEqual({ tag: 'not-evaluated', reason: 'timeout', message: 'could not be evaluated exactly within 0.5 seconds' })
+    // Recover the original exact marginal instead of summing eight roots.
+    const root = (n: number) => ({ tag: 'result', result: { tag: 'generic-root-obj', degree: 2, coefficients: [n, 0, -1], index: 2 } })
+    expect(value).toEqual(root(2))
+    for (const [letter, n] of [['B', 3], ['C', 5], ['D', 7]] as const) {
+      expect(await output.evaluate(tt, parse(`Pr(${letter})`))).toEqual(root(n))
+    }
+    expect(await output.evaluate(tt, parse('Pr(A)^2 = 1/2'))).toEqual({ tag: 'bool-result', result: true })
+    expect(await output.evaluate(tt, parse('Pr(A) + Pr(~A) = 1'))).toEqual({ tag: 'bool-result', result: true })
+    // Even the most complicated rows retain the exact polynomial and root index.
+    for (const [i, row] of Object.values(output.state_assignments).entries()) {
+      if (i === 0) continue
+      const mass = [2, 3, 5, 7].reduce((p, n, j) => p * ((i & (8 >> j)) ? 1 - 1 / Math.sqrt(n) : 1 / Math.sqrt(n)), 1)
+      expect(row).toMatchObject({ tag: 'generic-root-obj', decimal: mass.toFixed(4) })
+    }
+    expect(output.state_assignments[1]).toMatchObject({ degree: 4, coefficients: [3675, 0, -280, 0, 3], index: 3 })
     const single = await output.evaluate(tt, parse('Pr(A & B & C & D)'))
     expect(single).toEqual({ tag: 'result', result: { tag: 'generic-root-obj', degree: 2, coefficients: [210, 0, -1], index: 2 } })
   }, 60_000)
+
+  test('a partial bucket still uses individual rows and a shared marginal is counted once', async () => {
+    const solver = new WrappedSolver(await real_z3(), real_z3)
+    const { tt, output } = await solve(solver, ['Pr(A)^2 = 1/2', 'Pr(A & B) = 1/4', 'Pr(A & C) = 1/5'])
+    if (output.status !== 'sat') throw new Error(output.status)
+    for (const line of ['Pr(A)^2 = 1/2', 'Pr(A & B) = 1/4', 'Pr(A & C) = 1/5',
+      'Pr(A & B & C) * Pr(A) = 1/20', 'Pr(~A & B) = Pr(~A)/2', 'Pr(B | A) * Pr(A) = 1/4']) {
+      expect(await output.evaluate(tt, parse(line)), line).toEqual({ tag: 'bool-result', result: true })
+    }
+  })
+
+  test('direct algebraic values use the signed root and keep their exact identity', async () => {
+    const solver = new WrappedSolver(await real_z3(), real_z3)
+    const { tt, output } = await solve(solver, ['x^4 = 1/2', 'x < 0'])
+    if (output.status !== 'sat') throw new Error(output.status)
+    expect(output.variable_assignments.x).toMatchObject({ tag: 'generic-root-obj', decimal: '-0.8409', index: 1 })
+    expect(await output.evaluate(tt, parse('x^4 = 1/2'))).toEqual({ tag: 'bool-result', result: true })
+    expect(await output.evaluate(tt, parse('x = -0.8409'))).toEqual({ tag: 'bool-result', result: false })
+    expect(await output.evaluate(tt, parse('-x'))).toMatchObject({ tag: 'result', result: { decimal: '0.8409', index: 2 } })
+  })
 
   test('a comparison that Z3 leaves undecided is reported as such, never as false', async () => {
     const z3 = await real_z3()

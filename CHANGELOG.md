@@ -4,6 +4,16 @@
 > branch `prsat-3.0` of `fitelson/PrSAT` and deployed to
 > https://fitelson.org/PrSAT/dist/.
 
+## 2026-12-15 (exact evaluation of marginals and compact root display)
+
+- Evaluate model reuses exact probabilities from the reduced model when the
+  event is a union of whole buckets in one clique. This makes the individual
+  probabilities in the four-square-root example available immediately.
+- Higher-degree algebraic roots in the table, variable values and Evaluate
+  show a decimal preview when both bounds round alike. Select the preview
+  to expand the exact polynomial. Calculations keep the exact values.
+- Wide tables scroll separately, and the evaluator wraps long messages.
+
 ## 2026-12-15 (PrSAT 3.1 code-review fixes)
 
 Fixes for the findings of the 15 December 2026 review of the released app.

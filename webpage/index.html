@@ -585,9 +585,10 @@
             <p>
                 If the constraints are satisfiable, you'll see <strong>"Constraints are SATisfiable!"</strong> 
                 with a probability model displayed as a truth table. The <strong>Assignment</strong> column shows 
-                the probability assigned to each atomic state. Assignments may include 
-                exact algebraic numbers with radicals when rational solutions don't exist. This is a decision 
-                procedure, so its solutions are exact (no numerical calculations or approximations are involved here).
+                the probability assigned to each atomic state. PrSAT keeps the exact values for all
+                calculations. It shows quadratic roots as radicals with a decimal approximation.
+                For more complicated roots, it shows a decimal marked ≈ when it can verify
+                the rounding. Select the decimal to see the exact polynomial and root number.
             </p>
             
             <h3>Model Evaluation</h3>

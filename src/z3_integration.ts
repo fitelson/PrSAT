@@ -1,3 +1,4 @@
+import { rational_to_decimal_text } from './model_numbers'
 import { Arith, Bool, Context, Expr, init, Model, Tactic, Z3HighLevel, Z3LowLevel } from "z3-solver"
 import { match_s, S, spv, clause, s_to_string, default_clause } from "./s"
 import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, guard_div0_conditions_in_constraint, checked_integer_exponent, real_variable_id } from "./pr_sat"
@@ -131,7 +132,7 @@ export type ModelAssignmentOutput =
   | { tag: 'negative', inner: ModelAssignmentOutput }
   | { tag: 'rational', numerator: ModelAssignmentOutput, denominator: ModelAssignmentOutput }
   | { tag: 'root-obj', index: number, a: ModelAssignmentOutput, b: ModelAssignmentOutput, c: ModelAssignmentOutput }
-  | { tag: 'generic-root-obj', index: number, degree: number, coefficients: number[], coefficient_sources?: string[] }
+  | { tag: 'generic-root-obj', index: number, degree: number, coefficients: number[], coefficient_sources?: string[], decimal?: string }
   | { tag: 'unknown', s: S }
 
 export const literal_text = (literal: { value: number, source?: string }): string =>
@@ -165,6 +166,8 @@ export type EvaluateOptions = {
   keep_unevaluated?: boolean
   /** Lets the caller stop waiting for a Z3 call that does not return. */
   guard?: Z3CallGuard
+  /** Supplies exact isolating intervals for displaying algebraic numbers. */
+  api?: Z3LowLevel['Z3']
 }
 
 const seconds_text = (ms: number): string => {
@@ -233,7 +236,7 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
   model: Model<CtxKey>,
   tt: TruthTable,
   c_or_re: ConstraintOrRealExpr,
-  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+  state_values?: StateValues<CtxKey>,
   options?: EvaluateOptions,
 ): Promise<FancyEvaluatorOutput> => {
   const free_sentence_vars = free_sentence_variables_in_constraint_or_real_expr(c_or_re, new LetterSet(), new LetterSet([...tt.letters()]))
@@ -254,7 +257,7 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
     interrupt_z3(ctx)
   }, limit_ms)
   try {
-    return await evaluate_in_model(ctx, model, tt, c_or_re, state_values, guard, options?.keep_unevaluated === true)
+    return await evaluate_in_model(ctx, model, tt, c_or_re, state_values, guard, options?.keep_unevaluated === true, options?.api)
   } catch (error) {
     if (is_interruption(ctx, error)) {
       return not_evaluated(timed_out ? 'timeout' : 'unavailable', limit_ms)
@@ -270,9 +273,10 @@ const evaluate_in_model = async <CtxKey extends string>(
   model: Model<CtxKey>,
   tt: TruthTable,
   c_or_re: ConstraintOrRealExpr,
-  state_values: ReadonlyMap<number, Arith<CtxKey>> | undefined,
+  state_values: StateValues<CtxKey> | undefined,
   guard: Z3CallGuard,
   keep_unevaluated: boolean,
+  api?: Z3LowLevel['Z3'],
 ): Promise<FancyEvaluatorOutput> => {
   // An interrupt left pending (see interrupt_z3) would make the synchronous
   // `model.eval` below fail with "canceled".
@@ -314,7 +318,7 @@ const evaluate_in_model = async <CtxKey extends string>(
       values.last_state.set(n_states, last_value)
     }
   }
-  const lookup: ValueLookup<CtxKey> = { state: state_value, variable: (id) => constant(real_variable_id(id)) }
+  const lookup: ValueLookup<CtxKey> = { state: state_value, marginal: state_values?.marginal, variable: (id) => constant(real_variable_id(id)) }
 
   // true or false when Z3 decides the constraint, undefined when it does not.
   const truth_value = async (constraint: Constraint): Promise<boolean | undefined> => {
@@ -364,7 +368,7 @@ const evaluate_in_model = async <CtxKey extends string>(
   const translated = translate_real_expr(tt, c_or_re.real_expr)
   await need_last_state(real_expr_mentions_state(translated, index_last))
   const value_expr = await simplify(real_expr_to_arith(ctx, model, translated, undefined, lookup))
-  const output = parse_to_assignment(parse_s(value_expr.sexpr()))
+  const output = read_assignment(value_expr, api)
   // Anything but a number means Z3 did not finish the arithmetic.
   return output.tag === 'unknown' && !keep_unevaluated ? not_evaluated('undecided') : { tag: 'result', result: output }
 }
@@ -659,7 +663,7 @@ export const model_assignment_output_to_s = (output: ModelAssignmentOutput): S =
   }
 }
 
-const polynomial_text = (coefficients: bigint[]): string => {
+export const polynomial_text = (coefficients: bigint[]): string => {
   const degree = coefficients.length - 1
   let text = ''
   coefficients.forEach((c, index) => {
@@ -788,12 +792,35 @@ export const model_to_assigned_exprs = async <CtxKey extends string>(ctx: Contex
   return assigned_exprs
 }
 
-export const model_to_assignments = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, guard: Z3CallGuard = unguarded): Promise<Record<number, ModelAssignmentOutput>> => {
+// Ask Z3 about the actual algebraic numeral while its context is alive.
+// The index in a root-obj identifies a particular real root. Re-solving
+// the printed polynomial with floating-point coefficients can pick another.
+// Keep only a presentation string and only if both rational bounds round
+// identically. An ambiguous interval leaves the exact polynomial available.
+const read_assignment = <C extends string>(value: Expr<C>, api?: Z3LowLevel['Z3']): ModelAssignmentOutput => {
+  const result = parse_to_assignment(parse_s(value.sexpr()))
+  if (result.tag !== 'generic-root-obj' || result.degree <= 2 || !api) return result
+  const ctx = value.ctx.ptr
+  if (!api.is_algebraic_number(ctx, value.ast)) return result
+  const format = (bound: typeof value.ast) => {
+    // Copy each borrowed numeral immediately, before the next Z3 call.
+    const [n, d = '1'] = api.get_numeral_string(ctx, bound).split('/')
+    return rational_to_decimal_text(BigInt(n), BigInt(d))
+  }
+  for (const precision of [12, 32, 80]) {
+    const lo = format(api.get_algebraic_number_lower(ctx, value.ast, precision))
+    const hi = format(api.get_algebraic_number_upper(ctx, value.ast, precision))
+    if (lo === hi) return { ...result, decimal: lo }
+  }
+  return result
+}
+
+export const model_to_assignments = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, guard: Z3CallGuard = unguarded, api?: Z3LowLevel['Z3']): Promise<Record<number, ModelAssignmentOutput>> => {
   const assignments_map: Record<number, ModelAssignmentOutput> = {}
   const assigned_exprs = await model_to_assigned_exprs(ctx, model, guard)
   for (const [index, expr] of assigned_exprs) {
     // `expr` is already the simplified value of the variable.
-    assignments_map[index] = parse_to_assignment(parse_s(expr.sexpr()))
+    assignments_map[index] = read_assignment(expr, api)
   }
   return assignments_map
 }
@@ -1006,12 +1033,50 @@ export const model_satisfies_constraints = (
   }
 }
 
+// A clique's normalized bucket masses are exact marginals of the lifted
+// model, even with repeated assignments outside the clique. A requested
+// event is a union of buckets precisely when it contains every full-table
+// row of each bucket it meets. Otherwise keep the usual state-by-state sum.
+type StateValues<C extends string> = ReadonlyMap<number, Arith<C>> & {
+  marginal?: (indices: readonly number[]) => Arith<C> | undefined
+}
+
+const clique_marginal = <C extends string>(
+  ctx: Context<C>,
+  cliques: Extract<ModelLift, { kind: 'reduced' }>['cliques'],
+  probabilities: Arith<C>[][],
+): NonNullable<StateValues<C>['marginal']> => {
+  const sizes = cliques.map(({state_to_bucket, bucket_sizes}) => {
+    const counts = bucket_sizes.map(() => 0)
+    for (const bucket of state_to_bucket) counts[bucket]++
+    return counts
+  })
+  return indices => {
+    if (new Set(indices).size !== indices.length) return undefined
+    for (const [i, clique] of cliques.entries()) {
+      const hits = new Map<number, number>()
+      for (const state of indices) {
+        const bucket = clique.state_to_bucket[state]
+        hits.set(bucket, (hits.get(bucket) ?? 0) + 1)
+      }
+      if (![...hits].every(([b, n]) => n === sizes[i][b])) continue
+      const terms = [...hits.keys()].map(b => probabilities[i][b])
+      if (terms.length === sizes[i].length) return ctx.Real.val(1)
+      if (terms.length === 1) return terms[0]
+      // Use this shortcut only when it actually shrinks the sum.
+      if (terms.length < indices.length) return ctx.Sum(terms[0], ...terms.slice(1))
+    }
+    return undefined
+  }
+}
+
 const lift_reduced_model = async <CtxKey extends string>(
   ctx: Context<CtxKey>,
   model: Model<CtxKey>,
   lift: Extract<ModelLift, { kind: 'reduced' }>,
-  guard: Z3CallGuard = unguarded,
-): Promise<{ state_assignments: Record<number, ModelAssignmentOutput>, state_values: Map<number, Arith<CtxKey>> }> => {
+  guard: Z3CallGuard,
+  api: Z3LowLevel['Z3'],
+): Promise<{ state_assignments: Record<number, ModelAssignmentOutput>, state_values: StateValues<CtxKey> }> => {
   // Every piece of exact arithmetic runs in Z3's worker thread, where the time
   // limit can interrupt it. Only single values are read on this thread.
   const simplify = async (expr: Expr<CtxKey>): Promise<Arith<CtxKey>> => await exact_simplify(ctx, expr, guard) as Arith<CtxKey>
@@ -1110,6 +1175,10 @@ const lift_reduced_model = async <CtxKey extends string>(
     return { state_assignments, state_values }
   }
 
+  // Avoid adding dozens of high-degree algebraic state values to recover
+  // a marginal we already have. Rational sums need no extra index.
+  const marginal = clique_marginal(ctx, lift.cliques, bucket_probs)
+
   // 5. General exact algebraic path (handles root-obj irrationals cleanly, cached per bucket tuple).
   const is_zero_arith = (a: Arith<CtxKey>): boolean => {
     const sx = a.sexpr()
@@ -1148,18 +1217,19 @@ const lift_reduced_model = async <CtxKey extends string>(
           : ctx.Div(num_expr, den_factors.length === 1 ? den_factors[0] : ctx.Product(den_factors[0], ...den_factors.slice(1)))
         arith = await simplify(raw)
       }
-      entry = { assign: parse_to_assignment(parse_s(arith.sexpr())), arith }
+      entry = { assign: read_assignment(arith, api), arith }
       cache.set(key, entry)
     }
     state_assignments[i] = entry.assign
     state_values.set(i, entry.arith)
   }
-  return { state_assignments, state_values }
+  return { state_assignments, state_values: Object.assign(state_values, { marginal }) }
 }
 
 // Where the evaluator gets the value of a state or of a real variable. Without
 // one, the expression is built over Z3 constants, as the solver input is.
 type ValueLookup<CtxKey extends string> = {
+  marginal?: StateValues<CtxKey>['marginal']
   state(index: number): Arith<CtxKey>
   variable(id: string): Arith<CtxKey>
 }
@@ -1168,7 +1238,7 @@ export const real_expr_to_arith = <CtxKey extends string>(
   ctx: Context<CtxKey>,
   model: Model<CtxKey>,
   expr: RealExpr,
-  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+  state_values?: StateValues<CtxKey>,
   lookup?: ValueLookup<CtxKey>,
 ): Arith<CtxKey> => {
   const sub = (expr: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, expr, state_values, lookup)
@@ -1202,6 +1272,8 @@ export const real_expr_to_arith = <CtxKey extends string>(
     if (expr.indices.length === 0) {
       return ctx.Real.val(0)
     } else {
+      const marginal = lookup?.marginal?.(expr.indices)
+      if (marginal !== undefined) return marginal
       const state_arith = (state_index: number): Arith<CtxKey> =>
         lookup?.state(state_index) ?? state_values?.get(state_index) ?? ctx.Const(state_index_id(state_index), ctx.Real.sort())
       const first_var_expr = state_arith(expr.indices[0])
@@ -1219,7 +1291,7 @@ export const constraint_to_bool = <CtxKey extends string>(
   ctx: Context<CtxKey>,
   model: Model<CtxKey>,
   c: Constraint,
-  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+  state_values?: StateValues<CtxKey>,
   lookup?: ValueLookup<CtxKey>,
 ): Bool<CtxKey> => {
   const sub = (c: Constraint): Bool<CtxKey> => constraint_to_bool(ctx, model, c, state_values, lookup)
@@ -1938,7 +2010,7 @@ export class WrappedSolver {
     z3_interface: Z3Interface,
     ctx: Context<'main'>,
     model: Model<'main'>,
-    state_values?: ReadonlyMap<number, Arith<'main'>>,
+    state_values?: StateValues<'main'>,
   ) {
     return (tt: TruthTable, c_or_re: ConstraintOrRealExpr, options?: { limit_ms?: number, keep_unevaluated?: boolean }): Promise<FancyEvaluatorOutput> => {
       const limit_ms = options?.limit_ms ?? EVALUATE_LIMIT_MS
@@ -1981,7 +2053,7 @@ export class WrappedSolver {
           return Promise.race([this.track(call()), gave_up])
         }
         try {
-          return await fancy_evaluate_constraint_or_real_expr(ctx, model, tt, c_or_re, state_values, { limit_ms, guard, keep_unevaluated: options?.keep_unevaluated })
+          return await fancy_evaluate_constraint_or_real_expr(ctx, model, tt, c_or_re, state_values, { limit_ms, guard, keep_unevaluated: options?.keep_unevaluated, api: z3_interface.Z3 })
         } catch (error) {
           if (this.failed.has(z3_interface) || this.z3_interface !== z3_interface) {
             return not_evaluated('unavailable', limit_ms)
@@ -2187,13 +2259,13 @@ export class WrappedSolver {
             // above) would make the synchronous `model.eval` calls fail.
             await clear_pending_interrupt(ctx, guard)
             let state_assignments: Record<number, ModelAssignmentOutput>
-            let state_values: Map<number, Arith<'main'>> | undefined
+            let state_values: StateValues<'main'> | undefined
             if (lift.kind === 'reduced') {
-              const lifted = await lift_reduced_model(ctx, model, lift, guard)
+              const lifted = await lift_reduced_model(ctx, model, lift, guard, z3_interface.Z3)
               state_assignments = lifted.state_assignments
               state_values = lifted.state_values
             } else {
-              state_assignments = await model_to_assignments(ctx, model, guard)
+              state_assignments = await model_to_assignments(ctx, model, guard, z3_interface.Z3)
             }
             clearTimeout(model_timer)
             reading_model = false

@@ -1,9 +1,10 @@
+import { big_abs, gcd, rational_to_decimal_text, negate_decimal_text, simplifyQuadraticRoot } from './model_numbers'
 import { Editable, rEditable } from './editable';
 import { el, math_el, tel } from "./el";
 import { assert, assert_exists, fallthrough } from "./utils";
 import { parse_constraint, parse_constraint_or_real_expr } from "./parser";
 import { constraint_to_string, letter_string, TruthTable, variables_in_constraints } from "./pr_sat";
-import { exact_coefficients, FancyEvaluatorOutput, init_z3, literal_text, unevaluated_value_text, ModelAssignmentOutput, pr_sat_wrapped, PrSATResult, SOLVER_FAILED_PREFIX, WrappedSolver, WrappedSolverResult } from "./z3_integration";
+import { exact_coefficients, FancyEvaluatorOutput, init_z3, literal_text, polynomial_text, unevaluated_value_text, ModelAssignmentOutput, pr_sat_wrapped, PrSATResult, SOLVER_FAILED_PREFIX, WrappedSolver, WrappedSolverResult } from "./z3_integration";
 import { ConstraintOrRealExpr, PrSat } from "./types";
 import { InputBlockLogic } from "./display_logic";
 import { constraint_to_html, real_expr_to_html, state_id } from "./prsat_to_html";
@@ -31,248 +32,38 @@ const hasMathMLSupport = () => {
   return has_mathml
 }
 
-const display_polynomial_coefficient = (c: bigint): Node => {
-  if (c < 0n) {
-    return math_el('mrow', {}, math_el('mo', {}, '-'), math_el('mi', {}, (-c).toString()))
-  } else {
-    return math_el('mi', {}, c.toString())
-  }
+// Allow the exact polynomial to break across lines between its terms.
+// This also keeps its digits selectable when it is wider than a table cell.
+const exact_root_display = (root: Extract<ModelAssignmentOutput, { tag: 'generic-root-obj' }>): HTMLElement => {
+  const exact = el('span', { class: 'exact-root' }, `Root #${root.index} of `)
+  let first = true
+  exact_coefficients(root).forEach((c, i) => {
+    if (c === 0n) return
+    const degree = root.degree - i
+    const term = el('span', { class: 'root-term' }, c < 0n ? (first ? '−' : ' − ') : first ? '' : ' + ')
+    if (degree === 0 || big_abs(c) !== 1n) term.append(String(big_abs(c)))
+    if (degree > 0) term.append(el('i', {}, 'x'))
+    if (degree > 1) term.append(el('sup', {}, String(degree)))
+    exact.append(term)
+    first = false
+  })
+  return exact
 }
-
-const display_polynomial_term = (c: bigint, degree: number): Node => {
-  assert(c !== 0n, 'coefficient === zero so it shouldn\'t be displayed!')
-  const dc = display_polynomial_coefficient
-  if (degree === 0) {
-    return dc(c)
-  } else if (degree === 1) {
-    const x = math_el('mi', {}, 'x')
-    if (c === 1n) {
-      return x
-    } else if (c === -1n) {
-      return math_el('mrow', {}, math_el('mo', {}, '-'), x)
-    } else {
-      const m = math_el('mo', {}, '*')
-      return math_el('mrow', {}, dc(c), m, x)
-    }
-  } else {
-    // degree ≥ 2.
-    const x = math_el('msup', {}, math_el('mi', {}, 'x'), dc(BigInt(degree)))
-    if (c === 1n) {
-      return x
-    } else if (c === -1n) {
-      return math_el('mrow', {}, math_el('mo', {}, '-'), x)
-    } else {
-      const m = math_el('mo', {}, '*')
-      return math_el('mrow', {}, dc(c), m, x)
-    }
-  }
-}
-
-const display_polynomial = (coefficients: bigint[]): Node => {
-  const cs = coefficients
-  const final_node = math_el('mrow', {})
-  const terms = cs
-    .map((c, index) => ({ c, degree: cs.length - index - 1 }))
-    .filter(({ c }) => c !== 0n)
-
-  if (terms.length === 0) {
-    return math_el('mn', {}, '0')
-  }
-
-  for (const [index, { c, degree }] of terms.entries()) {
-    if (index === 0) {
-      final_node.appendChild(display_polynomial_term(c, degree))
-    } else {
-      final_node.appendChild(math_el('mo', {}, c < 0n ? '-' : '+'))
-      final_node.appendChild(display_polynomial_term(c < 0n ? -c : c, degree))
-    }
-  }
-  return final_node
-}
-
-// --- exact number helpers ---
-// Helper functions for simplifying quadratic roots and for decimal
-// approximations. Everything is done in BigInt: Z3's coefficients can exceed
-// what a double holds exactly, the displayed radical must equal the root, not
-// approximate it, and a decimal shown beside it must be right in every digit.
-//
-// Everything down to the "end of exact number helpers" line uses nothing from
-// the rest of this file. src/review_ui_main.spec.ts compiles that stretch on
-// its own to unit-test it (this file builds the page when imported, so it
-// cannot be imported by a unit test). Keep it self-contained.
-const big_abs = (n: bigint): bigint => n < 0n ? -n : n
-
-// Floor of the square root of a non-negative integer, by Newton's iteration
-// in BigInt. The number of steps grows with the logarithm of the size of n.
-// (A floating-point first guess corrected in steps of 1 took time
-// proportional to the square root of n for large n, and failed outright
-// above the range of a double.)
-const integer_sqrt = (n: bigint): bigint => {
-  if (n < 2n) return n
-  // 2^ceil(bits / 2) is at least the square root, and the iteration then
-  // decreases to its floor.
-  let x = 1n << BigInt((n.toString(2).length + 1) >> 1)
-  for (;;) {
-    const y = (x + n / x) >> 1n
-    if (y >= x) return x
-    x = y
-  }
-}
-
-const DECIMAL_PLACES = 4
-const DECIMAL_SCALE = 10n ** BigInt(DECIMAL_PLACES)
-// From here up, Number.prototype.toFixed switches to exponent notation too.
-const SCIENTIFIC_FROM = 10n ** 21n
-
-// floor(n / d + 1/2) for n >= 0, d > 0.
-const rounded_quotient = (n: bigint, d: bigint): bigint => (2n * n + d) / (2n * d)
-
-// Decimal text of the exact rational n / d (d not zero), computed in BigInt
-// so that no size of numerator or denominator can overflow or lose digits.
-// Four decimals, as Number.prototype.toFixed(4) gives. Exponent notation
-// (four decimals of mantissa) is used where four decimals would show no
-// significant digit, i.e. for a nonzero value that would read 0.0000, and
-// for values of 1e21 or more.
-const rational_to_decimal_text = (n: bigint, d: bigint): string => {
-  const sign = (n < 0n) !== (d < 0n) && n !== 0n ? '-' : ''
-  const a = big_abs(n)
-  const b = big_abs(d)
-  if (a === 0n) {
-    return `0.${'0'.repeat(DECIMAL_PLACES)}`
-  }
-  const fixed = rounded_quotient(a * DECIMAL_SCALE, b)
-  if (fixed !== 0n && a < b * SCIENTIFIC_FROM) {
-    const digits = fixed.toString().padStart(DECIMAL_PLACES + 1, '0')
-    return `${sign}${digits.slice(0, -DECIMAL_PLACES)}.${digits.slice(-DECIMAL_PLACES)}`
-  }
-  // The exponent e has 10^e <= a / b < 10^(e + 1). Counting digits gives it
-  // to within one.
-  const at_least_power_of_ten = (e: number): boolean =>
-    e >= 0 ? a >= b * 10n ** BigInt(e) : a * 10n ** BigInt(-e) >= b
-  let exponent = a.toString().length - b.toString().length
-  if (!at_least_power_of_ten(exponent)) {
-    exponent -= 1
-  }
-  let mantissa = exponent >= 0
-    ? rounded_quotient(a * DECIMAL_SCALE, b * 10n ** BigInt(exponent))
-    : rounded_quotient(a * DECIMAL_SCALE * 10n ** BigInt(-exponent), b)
-  if (mantissa >= 10n * DECIMAL_SCALE) {
-    // Rounding carried to 10.0000.
-    mantissa = DECIMAL_SCALE
-    exponent += 1
-  }
-  const digits = mantissa.toString()
-  return `${sign}${digits.slice(0, 1)}.${digits.slice(1)}e${exponent < 0 ? '-' : '+'}${Math.abs(exponent)}`
-}
-
-// The decimal text of minus the value (zero stays unsigned).
-const negate_decimal_text = (text: string): string =>
-  text.startsWith('-') ? text.slice(1) : /[1-9]/.test(text.split('e')[0]) ? `-${text}` : text
-
-const gcd = (a: bigint, b: bigint): bigint => {
-  a = big_abs(a)
-  b = big_abs(b)
-  while (b !== 0n) {
-    const t = b
-    b = a % b
-    a = t
-  }
-  return a
-}
-
-const gcd3 = (a: bigint, b: bigint, c: bigint): bigint => gcd(gcd(a, b), c)
-
-// Trial division stops here so a huge discriminant cannot freeze the page.
-const SQUARE_FACTOR_TRIAL_LIMIT = 100_000n
-
-// Returns [k, m] with n = k² * m exactly. m is square-free unless its only
-// remaining square factors are larger than the trial limit.
-const extractPerfectSquare = (n: bigint): [bigint, bigint] => {
-  if (n <= 0n) return [0n, 0n]
-  let k = 1n
-  let m = n
-  for (let i = 2n; i * i <= m && i <= SQUARE_FACTOR_TRIAL_LIMIT; i++) {
-    const square = i * i
-    while (m % square === 0n) {
-      k *= i
-      m /= square
-    }
-  }
-  const root = integer_sqrt(m)
-  if (root * root === m) {
-    k *= root
-    m = 1n
-  }
-  return [k, m]
-}
-
-type SimplifiedQuadratic = {
-  // Represents (numeratorConstant + numeratorSqrtCoeff * √squareFree) / denominator
-  numeratorConstant: bigint
-  numeratorSqrtCoeff: bigint
-  squareFree: bigint
-  denominator: bigint
-  // Decimal approximation of the value (see rational_to_decimal_text).
-  decimalText: string
-}
-
-// Decimal text of (constant + sqrt_coeff * √radicand) / denominator, with
-// denominator > 0 and radicand >= 0. The square root is taken in BigInt with
-// enough extra digits that the result is right even when the two terms nearly
-// cancel (a double loses every digit there).
-const quadratic_decimal_text = (constant: bigint, sqrt_coeff: bigint, radicand: bigint, denominator: bigint): string => {
-  const under_root = sqrt_coeff * sqrt_coeff * radicand
-  // |constant + sqrt_coeff√radicand| is at least 1 / (|constant| + |sqrt_coeff|√radicand)
-  // when it is not zero, so this many digits beyond the larger term leave
-  // about twelve correct significant digits.
-  const digits = Math.max(big_abs(constant).toString().length, Math.ceil(under_root.toString().length / 2)) + 12
-  const scale = 10n ** BigInt(digits)
-  const scaled_root = integer_sqrt(under_root * scale * scale)
-  const numerator = constant * scale + (sqrt_coeff < 0n ? -scaled_root : scaled_root)
-  return rational_to_decimal_text(numerator, denominator * scale)
-}
-
-// Simplify root number `index` (1 = smaller, 2 = larger) of ax² + bx + c.
-const simplifyQuadraticRoot = (a: bigint, b: bigint, c: bigint, index: number): SimplifiedQuadratic => {
-  // The root numbering below (index 1 takes -√) is for a positive leading
-  // coefficient. Negating all three coefficients keeps the roots.
-  if (a < 0n) {
-    a = -a
-    b = -b
-    c = -c
-  }
-  if (a === 0n) {
-    throw new Error('Leading coefficient is zero - not a quadratic')
-  }
-  const discriminant = b * b - 4n * a * c
-  if (discriminant < 0n) {
-    throw new Error('Negative discriminant - complex roots')
-  }
-
-  const [sqrtFactor, squareFree] = extractPerfectSquare(discriminant)
-  // √discriminant = sqrtFactor * √squareFree
-
-  // Root is (-b ± sqrtFactor * √squareFree) / (2a), and 2a is positive.
-  const sign = index === 1 ? -1n : 1n
-  let numeratorConstant = -b
-  let numeratorSqrtCoeff = sign * sqrtFactor
-  let denominator = 2n * a
-
-  // Find GCD and simplify
-  const g = gcd3(numeratorConstant, numeratorSqrtCoeff, denominator)
-  if (g > 1n) {
-    numeratorConstant /= g
-    numeratorSqrtCoeff /= g
-    denominator /= g
-  }
-
-  const decimalText = quadratic_decimal_text(numeratorConstant, numeratorSqrtCoeff, squareFree, denominator)
-
-  return { numeratorConstant, numeratorSqrtCoeff, squareFree, denominator, decimalText }
-}
-// --- end of exact number helpers ---
 
 const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
+  if (ma.tag === 'unknown') return el('span', { class: 'exact-root' }, unevaluated_value_text(ma.s))
+  if (ma.tag === 'generic-root-obj' && ma.degree > 2) {
+    if (ma.decimal === undefined) return exact_root_display(ma)
+    const summary = el('summary', { title: 'Show or hide the exact root' }, `≈ ${ma.decimal}`)
+    const details = el('details', { class: 'root-value' }, summary)
+    // Do not construct thousands of hidden polynomial terms on a large table.
+    details.ontoggle = () => {
+      if (details.hasAttribute('open') && details.childElementCount === 1) details.append(exact_root_display(ma))
+    }
+    // The evaluator row's click handler would take focus from the summary.
+    details.onclick = event => event.stopPropagation()
+    return details
+  }
   const quad_root_to_display = (aCoeff: bigint, bCoeff: bigint, cCoeff: bigint, index: number): Node => {
     assert(index === 1 || index === 2, `Expected root-obj index to equal 1 or 2!\nactual: ${index}`)
     const { numeratorConstant, numeratorSqrtCoeff, squareFree, denominator, decimalText } =
@@ -353,7 +144,7 @@ const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
           coefficients[2],
           ma.index)
       }
-      return math_el('mrow', {}, math_el('mtext', {}, `Root #${ma.index} of `), math_el('mpadded', { lspace: '0.2em' }, display_polynomial(coefficients)))
+      return math_el('mtext', {}, `Root #${ma.index} of ${polynomial_text(coefficients)}`)
     } else {
       return fallthrough('model_assignment_to_display', ma)
     }
@@ -503,9 +294,7 @@ const model_assignment_to_rational = (ma: ModelAssignmentOutput): { n: bigint, d
   }
 }
 
-// Decimal text of a model assignment, for the Decimals view. Undefined when
-// there is none to give (roots of polynomials of degree above 2), in which
-// case the exact form stays on screen.
+// A missing or ambiguous decimal leaves the exact form on screen.
 const model_assignment_to_decimal_text = (ma: ModelAssignmentOutput): string | undefined => {
   const rational = model_assignment_to_rational(ma)
   if (rational !== undefined) {
@@ -532,19 +321,20 @@ const model_assignment_to_decimal_text = (ma: ModelAssignmentOutput): string | u
 
 const fancy_evaluator_result_to_display = (output: FancyEvaluatorOutput, decimals: boolean = false): Node => {
   if (output.tag === 'result') {
-    if (decimals) {
+    // Higher roots already show a decimal with the exact form available.
+    if (decimals && !(output.result.tag === 'generic-root-obj' && output.result.degree > 2)) {
       const decimal_text = model_assignment_to_decimal_text(output.result)
       if (decimal_text !== undefined) {
-        return math_el('mn', {}, decimal_text)
+        return math_el('math', {}, math_el('mn', {}, decimal_text))
       }
     }
     return model_assignment_display(output.result)
   } else if (output.tag === 'bool-result') {
-    const value = math_el('mtext', {}, output.result ? '⊤' : '⊥')
+    const value = math_el('math', {}, math_el('mtext', {}, output.result ? '⊤' : '⊥'))
     if (output.undefined_terms) {
       // An undefined term makes its own comparison (and any negation around
       // it) false. Say so, since the bare truth value can look surprising.
-      return math_el('mrow', {}, value, math_el('mtext', { class: 'undefined-note' }, ` ${Constants.UNDEFINED_TERM_NOTE}`))
+      return el('span', {}, value, el('span', { class: 'undefined-note' }, ` ${Constants.UNDEFINED_TERM_NOTE}`))
     }
     return value
   } else if (output.tag === 'undeclared-vars') {
@@ -555,13 +345,13 @@ const fancy_evaluator_result_to_display = (output: FancyEvaluatorOutput, decimal
         return letter_string(v)
       }
     }).join(', ')
-    return math_el('mtext', { class: 'error' }, `Undeclared variables: ${fv_str}`)
+    return el('span', { class: 'error' }, `Undeclared variables: ${fv_str}`)
   } else if (output.tag === 'div0') {
-    return math_el('mtext', { class: 'error' }, Constants.DIV0)
+    return el('span', { class: 'error' }, Constants.DIV0)
   } else if (output.tag === 'not-evaluated') {
     // No value is known (time ran out, Z3 left it undecided, or the solver
     // was restarted). `message` completes the sentence "This ...".
-    return math_el('mtext', { class: 'error' }, `This ${output.message}.`)
+    return el('span', { class: 'error' }, `This ${output.message}.`)
   } else {
     return fallthrough('fancy_evaluator_result_to_display', output)
   }
@@ -584,21 +374,12 @@ const model_evaluators = (
         state.tag === 'finished' ? [state.truth_table, state.solver_output.solver_output]
         : state.tag === 'invalidated' && state.last.tag === 'finished' ? [state.last.truth_table, state.last.solver_output.solver_output]
         : [undefined, { status: 'unknown' }]
-      if (solve_result.status !== 'sat' || tt === undefined) {
-        const result_html = math_el('mtext', { class: 'error' }, Constants.NO_MODEL)
-        return math_el('math', {},
-          d,
-          math_el('mo', { class: 'yields' }, '⟾'),
-          result_html)
-      }
-
-      const result = await solve_result.evaluate(tt, e)
-
-      const result_html = fancy_evaluator_result_to_display(result, show_decimals.get())
-      return math_el('math', {},
-        d,
-        math_el('mo', { class: 'yields' }, '⟾'),
-        result_html)
+      const result = solve_result.status === 'sat' && tt !== undefined
+        ? fancy_evaluator_result_to_display(await solve_result.evaluate(tt, e), show_decimals.get())
+        : el('span', { class: 'error' }, Constants.NO_MODEL)
+      // Keep messages in normal HTML so they can wrap independently of MathML.
+      return el('span', { class: 'evaluation-result' },
+        math_el('math', {}, d, math_el('mo', { class: 'yields' }, '⟾')), result)
     }
   }
 
@@ -800,7 +581,7 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   const z3_state2 = new Editable<Z3SolverState>({ tag: 'loading' })
   const model_assignments2 = new Editable<{ truth_table: TruthTable, values: Record<number, ModelAssignmentOutput> } | undefined>(undefined)
   const evaluators = model_evaluators(state2, model_assignments2)
-  const right_side = el('div', {},
+  const right_side = el('div', { class: 'model-right' },
     // evaluators.element,  // Will be added in the state watcher.
   )
   const split_view = el('div', { class: 'model-split' },

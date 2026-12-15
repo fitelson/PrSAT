@@ -313,8 +313,102 @@ input::file-selector-button:hover {
 }
 
 .model-left {
-  border-right: solid gainsboro;
+  min-width: 0;
+  overflow-x: auto;
   padding-right: 1em;
+}
+
+/* A large table scrolls locally without displacing the evaluator. The
+   image exporter still sees the full intrinsic width of the table. */
+.model-container {
+  width: max-content;
+}
+
+.model-right {
+  flex: 1 0 min(26rem, 47%);
+  min-width: 0;
+}
+
+.model-right:empty {
+  display: none;
+}
+
+.root-value {
+  display: inline-block;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+  max-width: 100%;
+}
+
+.root-value summary {
+  cursor: pointer;
+  color: #096754;
+}
+
+.root-value summary::marker {
+  font-size: 0.75em;
+}
+
+.root-value summary:hover {
+  text-decoration: underline;
+}
+
+.exact-root {
+  display: inline-block;
+  max-width: clamp(8rem, 53vw - 18rem, 23rem);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-family: math, serif;
+  line-height: 1.6;
+  text-align: left;
+}
+
+.root-value[open] .exact-root {
+  display: block;
+  margin-top: 0.35em;
+}
+
+.root-term {
+  display: inline-block;
+  max-width: 100%;
+  white-space: pre-wrap;
+}
+
+.model-evaluators .generic-input-block > div,
+.model-evaluators .batch-input,
+.model-evaluators .batch-input textarea,
+.model-evaluators .single-input,
+.model-evaluators .single-input input.text {
+  box-sizing: border-box;
+  max-width: 100%;
+}
+
+.model-evaluators .single-input {
+  overflow-x: auto;
+}
+
+.model-evaluators .single-input > span {
+  margin-left: 0;
+}
+
+.evaluation-result {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  vertical-align: middle;
+  max-width: 100%;
+  margin-block: 0.18em;
+  column-gap: 0.3em;
+  overflow-wrap: anywhere;
+}
+
+.evaluation-result .exact-root {
+  max-width: 100%;
+}
+
+.evaluation-result > math {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 /* Model evaluators */
@@ -484,9 +578,22 @@ a:hover {
     flex-wrap: wrap;
   }
 
+  .model-left, .model-right {
+    flex: 1 0 100%;
+    max-width: 100%;
+  }
+
   .model-left {
-    border-right: none;
     padding-right: 0;
+  }
+
+  .model-container table thead th,
+  .model-container table tbody tr td {
+    padding-inline: 0.34em;
+  }
+
+  .exact-root {
+    max-width: clamp(7rem, 100vw - 12.5rem, 22rem);
   }
 
   .model-evaluators {

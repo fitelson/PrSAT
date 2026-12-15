@@ -713,3 +713,73 @@ test('a failed reload after Cancel can be retried with the same rows', async ({ 
   await solve(page, Constants.SAT)
   await expect_fraction(page.getByTestId(TestId.state_row.value(0)), '1', '3')
 })
+
+test('four irrational marginals fit alongside Evaluate and keep the exact roots accessible', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 850 })
+  await to_load(page)
+  await set_constraints(page, ['Pr(A)^2 = 1/2', 'Pr(B)^2 = 1/3', 'Pr(C)^2 = 1/5', 'Pr(D)^2 = 1/7'])
+  await solve(page, Constants.SAT)
+  const table = page.getByTestId(TestId.model_table)
+  await expect(table.locator('summary')).toHaveCount(15)
+  await expect(page.getByTestId(TestId.state_row.value(0))).toContainText('≈0.0690')
+  await expect(table.locator('summary').first()).toHaveText('≈ 0.1136')
+  await eval_input(page).fill('Pr(A)')
+  await expect(eval_output(page)).toContainText('≈0.7071')
+  await expect(eval_output(page).locator('msqrt')).toHaveText('2')
+  await expect(eval_output(page).locator('mfrac > *').last()).toHaveText('2')
+  await decimals_button(page).click()
+  await expect(eval_output(page)).toContainText('⟾0.7071')
+
+  const row = page.getByTestId(TestId.state_row.value(11))
+  await row.locator('summary').click()
+  await expect(row.locator('.exact-root')).toContainText('Root #9 of 182401906640625')
+  await expect(row.locator('sup').first()).toHaveText('16')
+  for (const width of [1440, 980, 720, 375]) {
+    await page.setViewportSize({ width, height: 900 })
+    const overflow = await page.evaluate(() => {
+      const selectors = ['.model-finder', '.model-split', '.model-evaluators', '.model-evaluators .single-input']
+      return selectors.filter(sel => {
+        const el = document.querySelector(sel)!
+        return el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > document.documentElement.clientWidth + 1
+      })
+    })
+    expect(overflow, String(width)).toEqual([])
+  }
+  await row.locator('summary').click()
+  await expect(row.locator('.exact-root')).toBeHidden()
+  await expect(eval_output(page)).toContainText('0.7071')
+})
+
+test('a higher-degree variable and its evaluation offer the exact root in either display mode', async ({ page }) => {
+  await to_load(page)
+  await set_constraints(page, ['x^4 = 1/2', 'x < 0'])
+  await solve(page, Constants.SAT)
+  const variable = page.getByTestId(TestId.variable_value('x'))
+  await expect(variable.locator('summary')).toHaveText('≈ -0.8409')
+  await variable.locator('summary').press('Enter')
+  await expect(variable.locator('.exact-root')).toContainText('Root #1')
+  await eval_input(page).fill('-x')
+  await expect(eval_output(page).locator('summary')).toHaveText('≈ 0.8409')
+  await decimals_button(page).click()
+  await expect(eval_output(page).locator('summary')).toHaveText('≈ 0.8409')
+  await eval_output(page).locator('summary').click()
+  await expect(eval_output(page).locator('.exact-root')).toContainText('Root #2')
+  await eval_input(page).fill('x = -0.8409')
+  await expect(eval_output(page)).toContainText('⊥')
+})
+
+test('the full Evaluate message wraps on a narrow screen', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await to_load(page)
+  await set_constraints(page, ['Pr(A)^65 = 1/2'])
+  await solve(page, Constants.SAT)
+  await eval_input(page).fill('Pr(A)^65 = 1/2')
+  const message = eval_output(page).locator('.error')
+  await expect(message).toHaveText('This could not be evaluated exactly (Z3 left it undecided).')
+  const visible = await message.evaluate(node => {
+    const r = node.getBoundingClientRect()
+    const row = node.closest('.single-input')!.getBoundingClientRect()
+    return r.left >= row.left && r.right <= row.right && r.right <= document.documentElement.clientWidth
+  })
+  expect(visible).toBe(true)
+})
