@@ -306,6 +306,17 @@ input::file-selector-button:hover {
   background-color: var(--border);
 }
 
+/* Model table on the left, Evaluate model on the right */
+.model-split {
+  display: flex;
+  margin-top: 0.4em;
+}
+
+.model-left {
+  border-right: solid gainsboro;
+  padding-right: 1em;
+}
+
 /* Model evaluators */
 .model-evaluators {
   margin-left: 1em;
@@ -464,4 +475,73 @@ a:hover {
 .unsat-message {
   color: var(--error);
   font-weight: 600;
+}
+
+/* Narrow screens (phones): nothing may be wider than the screen, and the
+   Evaluate panel goes below the table, not off to its right. */
+@media (max-width: 700px) {
+  .model-split {
+    flex-wrap: wrap;
+  }
+
+  .model-left {
+    border-right: none;
+    padding-right: 0;
+  }
+
+  .model-evaluators {
+    margin-left: 0;
+    margin-top: 0.8em;
+  }
+
+  .batch-input textarea {
+    box-sizing: border-box;
+    max-width: calc(100vw - 4em);
+  }
+
+  /* A long row keeps to the screen; its preview scrolls inside the row. */
+  .single-input {
+    box-sizing: border-box;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .single-input input.text {
+    box-sizing: border-box;
+    max-width: 100%;
+  }
+
+  /* Below 16px, iOS Safari zooms the page when a text box gets the focus. */
+  input[type=input],
+  input[type=number],
+  textarea {
+    font-size: 16px;
+  }
+}
+
+/* Printing: the results, without the controls. */
+@media print {
+  input[type=button],
+  input[type=file],
+  .batch-input,
+  .input-instructions {
+    display: none !important;
+  }
+
+  .header {
+    background: none;
+    box-shadow: none;
+    color: var(--text);
+  }
+
+  .header h1,
+  .header a {
+    color: var(--text);
+  }
+
+  .model-finder,
+  .generic-input-block {
+    overflow: visible;
+    background: none;
+  }
 }

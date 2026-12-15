@@ -1,4 +1,4 @@
-import { describe, test, expect } from 'vitest'
+import { describe, test, expect, vi } from 'vitest'
 import { ModelAssignmentOutput, model_assignment_output_to_string, model_assignment_output_to_s, parse_to_assignment, poly_s, run_solve_cancel_logic } from './z3_integration'
 import { S } from './s'
 import { sleep } from './utils'
@@ -153,7 +153,6 @@ describe('WrappedSolver', () => {
         cancel_timeout_ms: number,
         time_to_actually_cancel_ms: number,
         ignore_abort: boolean,
-        fudge_ms: number,
       },
       expected_result: R,
     ) => {
@@ -182,18 +181,18 @@ describe('WrappedSolver', () => {
         return 'slow-cancelled'
       }
 
-      const start = performance.now()
-      const [result] = await Promise.all([
-        run_solve_cancel_logic(on_run, on_cancel, on_slow_cancel, config.cancel_timeout_ms, ac.signal),
-        (async () => {
-          await sleep(config.time_before_cancel_ms)
-          ac.abort()
-        })(),
-      ])
-      expect(result).toEqual(expected_result)  // slow-cancelled because on_cancel clearly didn't work if on_run is still going.
-      const actual_time = performance.now() - start
-
-      expect(Math.abs(actual_time - expected_cancel_time)).toBeLessThan(config.fudge_ms)
+      vi.useFakeTimers()
+      try {
+        const start = performance.now()
+        const result = run_solve_cancel_logic(on_run, on_cancel, on_slow_cancel, config.cancel_timeout_ms, ac.signal)
+        await vi.advanceTimersByTimeAsync(config.time_before_cancel_ms)
+        ac.abort()
+        await vi.advanceTimersByTimeAsync(expected_cancel_time - config.time_before_cancel_ms)
+        expect(await result).toEqual(expected_result)
+        expect(performance.now() - start).toBe(expected_cancel_time)
+      } finally {
+        vi.useRealTimers()
+      }
     }
 
     test('cancel within cancel timeout', async () => {
@@ -201,7 +200,6 @@ describe('WrappedSolver', () => {
         time_before_cancel_ms: 10,
         cancel_timeout_ms: 50,
         time_to_actually_cancel_ms: 30,
-        fudge_ms: 20,
         ignore_abort: false,
       }, 'cancelled')
     })
@@ -210,7 +208,6 @@ describe('WrappedSolver', () => {
         time_before_cancel_ms: 10,
         cancel_timeout_ms: 50,
         time_to_actually_cancel_ms: 60,
-        fudge_ms: 20,
         ignore_abort: false,
       }, 'slow-cancelled')
     })
@@ -220,7 +217,6 @@ describe('WrappedSolver', () => {
         time_before_cancel_ms: 10,
         cancel_timeout_ms: 50,
         time_to_actually_cancel_ms: 30,
-        fudge_ms: 20,
         ignore_abort: true,
       }, 'slow-cancelled')
     })
@@ -229,7 +225,6 @@ describe('WrappedSolver', () => {
         time_before_cancel_ms: 10,
         cancel_timeout_ms: 50,
         time_to_actually_cancel_ms: 60,
-        fudge_ms: 20,
         ignore_abort: true,
       }, 'slow-cancelled')
     })

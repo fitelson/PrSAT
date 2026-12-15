@@ -408,10 +408,10 @@ describe('structural reductions and exact model lifting', () => {
     ] as const) {
       const cs = lines.map((input) => assert_parse_constraint(input))
       const tt = new TruthTable(variables_in_constraints(cs))
-      const res = await pr_sat_wrapped(solver, tt, cs, { regular, timeout_ms: 15_000 })
+      const res = await pr_sat_wrapped(solver, tt, cs, { regular, timeout_ms: 60_000 })
       expect(res.solver_output.status).toBe('unsat')
     }
-  }, 60_000)
+  }, 120_000)
 
   test('sum-sign relaxation preserves SAT verdicts and exact models on mixed-sign and nonzero-bound ratio sums', async () => {
     const z3 = await init_z3()

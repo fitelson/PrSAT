@@ -7,13 +7,16 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Source+Sans+Pro:wght@400;600;700&family=Source+Code+Pro:wght@400;500&display=swap" rel="stylesheet">
-    <script type="module" crossorigin src="./assets/index-59hBvKJf.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-lUWEyZnA.css">
+    <script type="module" crossorigin src="./assets/index-BbDjNkkw.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-CT16CjOo.css">
   </head>
   <body>
-    <!-- Remove if building for anything but GitHub Pages! (needed for GH Pages though) -->
+    <!-- Z3 needs a cross-origin isolated page. This script supplies the isolation
+         (through a service worker) only on hosts that cannot send the COOP/COEP
+         headers themselves, such as GitHub Pages. Where the server sends them
+         (fitelson.org, the dev and preview servers) it registers nothing. -->
     <script src="coi-serviceworker.js"></script>
-    <script src="z3-built.js?v=7ef9e4397a111e5d"></script>
+    <script src="z3-built.js?v=55f5a31224113460"></script>
     <script>
       globalThis.global = { initZ3: globalThis.initZ3 };
     </script>

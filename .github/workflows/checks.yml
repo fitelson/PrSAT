@@ -1,0 +1,33 @@
+name: PrSAT checks
+
+# Exercise the pushed commit. The separate shared workflow tests branch heads.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          cache: npm
+      # Fails while CHANGELOG.md still holds an unfinished-section marker.
+      - run: npm run check:notes
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm run test:unit -- --maxWorkers=2
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e

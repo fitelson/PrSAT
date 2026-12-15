@@ -1,6 +1,43 @@
 # Correct MIME type for WebAssembly
 AddType application/wasm .wasm
 
+# Send plain-http visitors to https. Over http the page is not a secure
+# context: browsers ignore the isolation headers below, SharedArrayBuffer is
+# missing, and Z3 cannot run.
+#   * It should not loop: its target is always https, and it is skipped when
+#     anything says the visitor already used https: the connection itself
+#     (HTTPS), the scheme or port the server is configured to answer for
+#     (REQUEST_SCHEME, SERVER_PORT), or a TLS-terminating proxy in front
+#     (X-Forwarded-Proto, X-Forwarded-Ssl). A front layer that ends TLS and
+#     says so in none of these ways would still loop: after the first deploy,
+#     check that the https address answers 200 (scripts/deploy.sh does, and
+#     puts the previous .htaccess back if it does not).
+#   * It applies only on fitelson.org, and the target is written out here, not
+#     copied from the Host header. Localhost and every other host are left
+#     alone.
+#   * It answers 302 with "no-store", so no browser or cache keeps it:
+#     deleting this block undoes it at once.
+#   * It uses mod_alias inside <If>, which needs only the FileInfo override
+#     that this file already relies on (AddType, Header). mod_rewrite would
+#     also need FollowSymLinks and answers 403 for everything without it.
+<IfModule mod_alias.c>
+    <If "%{HTTPS} != 'on' && %{REQUEST_SCHEME} != 'https' && %{SERVER_PORT} != '443' && %{req_novary:X-Forwarded-Ssl} != 'on' && %{req_novary:X-Forwarded-Proto} !~ /https/i && %{HTTP_HOST} =~ /^(www\.)?fitelson\.org(:80)?$/i">
+        Redirect 302 "/" "https://fitelson.org/"
+        <IfModule mod_headers.c>
+            Header always set Cache-Control "no-store"
+        </IfModule>
+    </If>
+</IfModule>
+
+# Do not list the assets directory. "Options -Indexes" is the usual way, but it
+# is a server error for this whole directory when the host does not allow the
+# Options override, and nothing shows that fitelson.org does. RedirectMatch
+# needs only FileInfo, as above. It answers 404 for the directory address
+# itself; the files inside are unaffected.
+<IfModule mod_alias.c>
+    RedirectMatch 404 "/assets/?$"
+</IfModule>
+
 # Enable SharedArrayBuffer (required for Z3 threading)
 # These headers enable cross-origin isolation
 <IfModule mod_headers.c>
@@ -8,10 +45,13 @@ AddType application/wasm .wasm
     Header set Cross-Origin-Embedder-Policy "require-corp"
     Header set Cross-Origin-Resource-Policy "cross-origin"
 
-    # Allow service worker broader scope
-    <Files "coi-serviceworker.js">
-        Header set Service-Worker-Allowed "/"
-    </Files>
+    # Baseline hardening. Every file here is served with its real type, and
+    # this referrer policy is what current browsers already apply by default.
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+
+    # No Service-Worker-Allowed header: coi-serviceworker.js registers itself
+    # with the default scope, which is this directory.
 </IfModule>
 
 # Compress text and WebAssembly in transit. The Z3 engine is 39 MB as stored

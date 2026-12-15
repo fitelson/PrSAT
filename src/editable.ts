@@ -157,6 +157,10 @@ export class EditableDLL<T> {
     return [...this.values][index]
   }
 
+  has(t: T): boolean {
+    return this.values.contains(t)
+  }
+
   get_previous(t: T): T | undefined {
     const all_t_elements = [...this.values.data_containers(t)]
     assert(all_t_elements.length === 1, 'EditableDLL element appears 0 or ≥ 2 times in the list!')

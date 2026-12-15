@@ -5114,7 +5114,7 @@ var ASM_CONSTS = {
   
   
   var __emscripten_thread_mailbox_await = (pthread_ptr) => {
-      if (typeof Atomics.waitAsync === 'function') {
+      if (!ENVIRONMENT_IS_WEB && typeof Atomics.waitAsync === 'function') {
         // Wait on the pthread's initial self-pointer field because it is easy and
         // safe to access from sending threads that need to notify the waiting
         // thread.
@@ -8340,6 +8340,12 @@ run();
 // We assign to the `moduleRtn` global here and configure closure to see
 // this as and extern so it won't get minified.
 
+if (ENVIRONMENT_IS_WEB) {
+  readyPromise.catch(() => {
+    clearInterval(runDependencyWatcher);
+    PThread.terminateAllThreads();
+  });
+}
 moduleRtn = readyPromise;
 
 // Assertion for attempting to access module properties on the incoming

@@ -57,12 +57,13 @@ const { gt, gte, eq, cnot, lte, lt, cand, cor } = constraint_builder
 // https://stackoverflow.com/questions/9939760/how-do-i-convert-an-integer-to-binary-in-javascript
 const to_bin_str = (n: number) => (n >>> 0).toString(2)
 
+// Compares code units, not String.localeCompare: the browser's language must
+// not decide the column order (Lithuanian puts Y before J, Estonian Z before T).
 const comp_letters = (a: SentenceMap['letter'], b: SentenceMap['letter']): number => {
-  const local_comp = a.id.localeCompare(b.id)
-  if (local_comp === 0) {
+  if (a.id === b.id) {
     return a.index - b.index
   } else {
-    return local_comp
+    return a.id < b.id ? -1 : 1
   }
 }
 
@@ -754,11 +755,25 @@ export const div0_conditions_in_constraint_or_real_expr = (c_or_re: ConstraintOr
   }
 }
 
+// A literal keeps its typed digits in `source` whenever its double does not
+// print back to them, and the double of a non-integer numeral such as
+// 2.0000000000000000001 is an integer. So the digits as typed decide.
+const integer_literal_value = (literal: RealExprMap['literal']): number | undefined => {
+  if (!Number.isSafeInteger(literal.value)) {
+    return undefined
+  }
+  if (literal.source !== undefined && !/^[0-9]+(\.0+)?$/.test(literal.source)) {
+    return undefined
+  }
+  return literal.value
+}
+
 export const signed_integer_literal_value = (expr: RealExpr): number | undefined => {
-  if (expr.tag === 'literal' && Number.isSafeInteger(expr.value)) {
-    return expr.value
-  } else if (expr.tag === 'negative' && expr.expr.tag === 'literal' && Number.isSafeInteger(expr.expr.value)) {
-    return -expr.expr.value
+  if (expr.tag === 'literal') {
+    return integer_literal_value(expr)
+  } else if (expr.tag === 'negative' && expr.expr.tag === 'literal') {
+    const value = integer_literal_value(expr.expr)
+    return value === undefined ? undefined : -value
   }
   return undefined
 }
@@ -1361,19 +1376,58 @@ const power_expansion_cost = (expr: RealExpr): number => {
   }
 }
 
-// Shared by the solver translation and the model evaluator.
-export const checked_integer_exponent = (base: RealExpr, exponent: RealExpr): number => {
+const contains_power = (expr: RealExpr): boolean => {
+  if (expr.tag === 'literal' || expr.tag === 'variable' || expr.tag === 'probability' || expr.tag === 'given_probability' || expr.tag === 'state_variable_sum') {
+    return false
+  } else if (expr.tag === 'negative') {
+    return contains_power(expr.expr)
+  } else if (expr.tag === 'power') {
+    return true
+  } else if (expr.tag === 'divide') {
+    return contains_power(expr.numerator) || contains_power(expr.denominator)
+  } else {
+    return contains_power(expr.left) || contains_power(expr.right)
+  }
+}
+
+export type ExponentProblem =
+  | { tag: 'not_integer_literal' }
+  | { tag: 'too_large', exponent: number }
+  | { tag: 'expansion', exponent: number, cost: number, nested: boolean }
+
+// Why `base^exponent` is not supported, or undefined when it is. The parser
+// reports this when a line is typed. The translation and the evaluator check
+// again, because a translated Pr(...) base costs one term per truth-table row
+// it covers, which is known only once all the sentence letters are.
+export const exponent_problem = (base: RealExpr, exponent: RealExpr): ExponentProblem | undefined => {
   const exp = signed_integer_literal_value(exponent)
   if (exp === undefined) {
-    throw new Error('Exponentiation requires an integer literal exponent.')
+    return { tag: 'not_integer_literal' }
   }
   if (Math.abs(exp) > MAX_ABS_SOLVER_EXPONENT) {
-    throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exp}.`)
+    return { tag: 'too_large', exponent: exp }
   }
-  if (Math.abs(exp) * power_expansion_cost(base) > MAX_POWER_EXPANSION) {
+  const cost = power_expansion_cost(base)
+  if (Math.abs(exp) * cost > MAX_POWER_EXPANSION) {
+    return { tag: 'expansion', exponent: exp, cost, nested: contains_power(base) }
+  }
+  return undefined
+}
+
+// Shared by the solver translation and the model evaluator.
+export const checked_integer_exponent = (base: RealExpr, exponent: RealExpr): number => {
+  const problem = exponent_problem(base, exponent)
+  if (problem === undefined) {
+    return assert_exists(signed_integer_literal_value(exponent))
+  } else if (problem.tag === 'not_integer_literal') {
+    throw new Error('Exponentiation requires an integer literal exponent.')
+  } else if (problem.tag === 'too_large') {
+    throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${problem.exponent}.`)
+  } else if (problem.nested) {
     throw new Error(`Nested exponents multiply: this power expands to more than ${MAX_POWER_EXPANSION} terms.`)
+  } else {
+    throw new Error(`This power is too large to expand: exponent ${problem.exponent} over a base of ${problem.cost} terms gives more than ${MAX_POWER_EXPANSION} terms. A probability counts one term for each truth-table row it covers, so use a smaller exponent or fewer sentence letters.`)
   }
-  return exp
 }
 
 export const real_expr_to_smtlib = (expr: RealExpr): S => {

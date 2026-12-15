@@ -10,7 +10,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "copy-files": "cp node_modules/z3-solver/build/z3-built.js node_modules/z3-solver/build/z3-built.wasm public",
+    "copy-files": "node scripts/copy-z3.mjs",
     "build": "npm run copy-files && tsc && vite build",
     "lint": "eslint src tests *.config.ts --max-warnings=0",
     "preview": "vite preview",
@@ -18,7 +18,8 @@
     "test:e2e": "playwright test --project chromium",
     "test": "npm run test:unit && npm run test:e2e",
     "test-single": "vitest --allowOnly",
-    "deploy": "npm run build && scp -r dist/. fitelson@fitelson.org:/home/fitelson/www/www/PrSAT/dist/"
+    "check:notes": "! grep -n -E 'COORDINATOR:|\\(assigned\\)' CHANGELOG.md",
+    "deploy": "npm run check:notes && npm run lint && npm run build && npm run test:unit -- --maxWorkers=2 && npm run test:e2e && sh scripts/deploy.sh"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",

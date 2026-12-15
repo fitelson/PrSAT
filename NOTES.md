@@ -1,4 +1,17 @@
-# PrSAT 3.0 Development Notes
+# PrSAT 3.0 Development Notes (historical)
+
+> These are session notes from January and February 2026, when the app was
+> PrSAT 3.0. They are kept as a record and are not updated. What has changed
+> since (see `CLAUDE.md` and `CHANGELOG.md` for the current state):
+>
+> - The app is now PrSAT 3.1. Its header reads "PrSAT 3.1" and no longer links
+>   to the video demo.
+> - The landing page is `webpage/index.html` (deployed to
+>   https://fitelson.org/PrSAT/), not `PrSAT_3.0.html`.
+> - The app is deployed to https://fitelson.org/PrSAT/dist/ with
+>   `npm run deploy` (`scripts/deploy.sh`), and the server sets the isolation
+>   headers itself through `public/.htaccess`.
+> - `z3-built.wasm` is about 40.5 MB (Z3 5.5.0), about 9 MB in transit.
 
 ## Session: February 11, 2026
 

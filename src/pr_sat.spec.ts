@@ -317,7 +317,6 @@ const state_dnf_to_sentence = (tt: TruthTable, state_dnf: number[]): Sentence =>
 }
 
 describe('translate', () => {
-  test('something')
   // const { power } = real_expr_builder
   const { power } = PrSatUtils.inits.RealExpr
   const A = letter({ id: 'A', index: 0 })
@@ -519,30 +518,30 @@ const random_state_values = (tt: TruthTable, random: Random): Record<number, num
 const test_re_eval = (tt: TruthTable, state_values: Record<number, number>, expr: RealExpr) => {
   test(real_expr_to_string(expr), () => {
     const [status2, value2] = evaluate_real_expr_2(tt, state_values, expr)
-    try {
-      const value1 = evaluate_real_expr(tt, state_values, expr)
-      expect(value1).toEqual(value2)
-    } catch {
-      expect(status2).toBeFalsy()
-    }
+    const legacy = () => evaluate_real_expr(tt, state_values, expr)
+    // The legacy evaluator uses JS division, including Infinity/NaN at
+    // zero. The checked evaluator reports that case explicitly.
+    if (status2) expect(legacy()).toEqual(value2)
+    else if (value2.tag === 'undeclared-vars') expect(legacy).toThrow()
+    else expect(value2.tag).toBe('div0')
   })
 }
 
 const test_constraint_eval = (tt: TruthTable, state_values: Record<number, number>, constraint: Constraint) => {
   test(constraint_to_string(constraint), () => {
     const [status2, value2] = evaluate_constraint_2(tt, state_values, constraint)
-    try {
-      const value1 = evaluate_constraint(tt, state_values, constraint)
-      expect(value1).toEqual(value2)
-    } catch {
-      expect(status2).toBeFalsy()
-    }
+    const legacy = () => evaluate_constraint(tt, state_values, constraint)
+    // The legacy evaluator uses JS division, including Infinity/NaN at
+    // zero. The checked evaluator reports that case explicitly.
+    if (status2) expect(legacy()).toEqual(value2)
+    else if (value2.tag === 'undeclared-vars') expect(legacy).toThrow()
+    else expect(value2.tag).toBe('div0')
   })
 }
 
 describe('evaluate with state_values', () => {
   const n_letters = 4
-  const random = new Random()
+  const random = new Random('evaluator-20261215')
   const [letters] = random_letters_and_assignments(random, n_letters)
   const tt = make_tt(letters)
 

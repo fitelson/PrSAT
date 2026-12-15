@@ -102,15 +102,38 @@ export const real_expr_to_html = (expr: RealExpr, wrap_in_math_element: boolean)
       return math_el('mrow', {}, op, wrap(expr.expr, ['literal', 'probability', 'given_probability', 'variable']))
     } else if (expr.tag === 'power') {
       return math_el('msup', {}, wrap(expr.base, ['literal', 'probability', 'given_probability', 'variable']), sub(expr.exponent))
-    } else if (expr.tag === 'plus') {
-      const op = math_el('mo', {}, '+')
-      return math_el('mrow', {}, wrap(expr.left, ['literal', 'variable', 'probability', 'given_probability', 'negative', 'plus', 'minus', 'multiply', 'divide', 'power']), op, wrap(expr.right, ['variable', 'literal', 'probability', 'given_probability', 'negative', 'multiply', 'divide', 'power']))
-    } else if (expr.tag === 'minus') {
-      const op = math_el('mo', {}, '-')
-      return math_el('mrow', {}, wrap(expr.left, ['variable', 'literal', 'probability', 'given_probability', 'negative', 'plus', 'minus', 'multiply', 'divide', 'power']), op, wrap(expr.right, ['variable', 'literal', 'probability', 'given_probability', 'negative', 'multiply', 'divide', 'power']))
+    } else if (expr.tag === 'plus' || expr.tag === 'minus') {
+      // A chain a + b - c + ... is nested to the left, and a sum or difference
+      // on the left needs no parentheses, so the whole chain is drawn as ONE
+      // row. One nested row per addend made the browser's layout time grow
+      // with the cube of the number of addends (seconds for a few hundred).
+      const rights: ['+' | '-', RealExpr][] = []
+      let leftmost: RealExpr = expr
+      while (leftmost.tag === 'plus' || leftmost.tag === 'minus') {
+        rights.push([leftmost.tag === 'plus' ? '+' : '-', leftmost.right])
+        leftmost = leftmost.left
+      }
+      const row = math_el('mrow', {}, wrap(leftmost, ['literal', 'variable', 'probability', 'given_probability', 'negative', 'multiply', 'divide', 'power']))
+      for (let index = rights.length - 1; index >= 0; index--) {
+        const [symbol, right] = assert_exists(rights[index])
+        row.appendChild(math_el('mo', {}, symbol))
+        row.appendChild(wrap(right, ['variable', 'literal', 'probability', 'given_probability', 'negative', 'multiply', 'divide', 'power']))
+      }
+      return row
     } else if (expr.tag === 'multiply') {
-      const op = math_el('mo', {}, '*')
-      return math_el('mrow', {}, wrap(expr.left, ['variable', 'literal', 'probability', 'given_probability', 'negative', 'multiply', 'divide', 'power']), op, wrap(expr.right, ['variable', 'literal', 'probability', 'given_probability', 'negative', 'power', 'divide']))
+      // A chain a * b * c * ... is drawn as one row for the same reason.
+      const rights: RealExpr[] = []
+      let leftmost: RealExpr = expr
+      while (leftmost.tag === 'multiply') {
+        rights.push(leftmost.right)
+        leftmost = leftmost.left
+      }
+      const row = math_el('mrow', {}, wrap(leftmost, ['variable', 'literal', 'probability', 'given_probability', 'negative', 'divide', 'power']))
+      for (let index = rights.length - 1; index >= 0; index--) {
+        row.appendChild(math_el('mo', {}, '*'))
+        row.appendChild(wrap(assert_exists(rights[index]), ['variable', 'literal', 'probability', 'given_probability', 'negative', 'power', 'divide']))
+      }
+      return row
     } else if (expr.tag === 'divide') {
       const n = math_el('mrow', {}, wrap(expr.numerator, ['state_variable_sum', 'variable', 'literal', 'probability', 'given_probability', 'negative', 'plus', 'minus', 'multiply', 'power']))
       const d = math_el('mrow', {}, wrap(expr.denominator, ['state_variable_sum', 'variable', 'literal', 'probability', 'given_probability', 'negative', 'plus', 'minus', 'multiply', 'power']))

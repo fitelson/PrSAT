@@ -9,7 +9,10 @@
     <link href="https://fonts.googleapis.com/css2?family=Source+Sans+Pro:wght@400;600;700&family=Source+Code+Pro:wght@400;500&display=swap" rel="stylesheet">
   </head>
   <body>
-    <!-- Remove if building for anything but GitHub Pages! (needed for GH Pages though) -->
+    <!-- Z3 needs a cross-origin isolated page. This script supplies the isolation
+         (through a service worker) only on hosts that cannot send the COOP/COEP
+         headers themselves, such as GitHub Pages. Where the server sends them
+         (fitelson.org, the dev and preview servers) it registers nothing. -->
     <script src="coi-serviceworker.js"></script>
     <script src="z3-built.js"></script>
     <script>

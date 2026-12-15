@@ -1,10 +1,9 @@
 import { Editable, rEditable } from './editable';
 import { el, math_el, tel } from "./el";
-import { assert, assert_exists, fallthrough, sleep } from "./utils";
+import { assert, assert_exists, fallthrough } from "./utils";
 import { parse_constraint, parse_constraint_or_real_expr } from "./parser";
 import { constraint_to_string, letter_string, TruthTable, variables_in_constraints } from "./pr_sat";
-import { exact_coefficients, FancyEvaluatorOutput, init_z3, literal_text, ModelAssignmentOutput, pr_sat_wrapped, PrSATResult, WrappedSolver, WrappedSolverResult } from "./z3_integration";
-import { s_to_string } from "./s";
+import { exact_coefficients, FancyEvaluatorOutput, init_z3, literal_text, unevaluated_value_text, ModelAssignmentOutput, pr_sat_wrapped, PrSATResult, SOLVER_FAILED_PREFIX, WrappedSolver, WrappedSolverResult } from "./z3_integration";
 import { ConstraintOrRealExpr, PrSat } from "./types";
 import { InputBlockLogic } from "./display_logic";
 import { constraint_to_html, real_expr_to_html, state_id } from "./prsat_to_html";
@@ -20,93 +19,6 @@ import * as htmlToImage from 'html-to-image';
 const root = assert_exists(document.getElementById('app'), 'Root element with id \'#app\' doesn\'t exist!')
 
 type Constraint = PrSat['Constraint']
-// type RealExpr = PrSat['RealExpr']
-// type Sentence = PrSat['Sentence']
-
-// type SingleInputCallbacks<ParseOutput extends {}> = {
-//   siblings: EditableDLL<SingleInput<ParseOutput>>
-//   set_is_ready: (si: SingleInput<ParseOutput>, is_ready: boolean) => void
-//   make_newline: (si: SingleInput<ParseOutput>) => void
-//   remove: (si: SingleInput<ParseOutput>) => void
-//   focus_first: () => void
-//   focus_next: (si: SingleInput<ParseOutput>) => void
-//   focus_prev: (si: SingleInput<ParseOutput>) => void
-// }
-
-// type SingleInput<ParseOutput extends {}> = {
-//   full: HTMLElement
-//   input: HTMLInputElement
-//   watch_group: WatchGroup<unknown>
-//   constraint: rEditable<ParseOutput | undefined | { error: string }>
-//   set_text: (text: string) => void
-// }
-
-// const single_input_callbacks_after = <ParseOutput extends {}>(
-//   test_id_gen: TestIdGenerator,
-//   siblings: EditableDLL<SingleInput<ParseOutput>>,
-//   placeholder: string,
-//   input_instructions: string,
-//   parser: (text: string) => Res<ParseOutput, string>,
-//   display: (output: ParseOutput) => Element,
-// ): [Editable<boolean>, SingleInputCallbacks<ParseOutput>] => {
-//   const ready_set = new Set<SingleInput<ParseOutput>>()
-//   const all_are_ready = new Editable(false)
-//   const recheck_ready = () => {
-//     if (ready_set.size === siblings.size()) {
-//       all_are_ready.set(true)
-//     } else if (all_are_ready.get() === true && ready_set.size < siblings.size()) {
-//       all_are_ready.set(false)
-//     }
-//   }
-//   const self: SingleInputCallbacks<ParseOutput> = {
-//     siblings,
-//     set_is_ready: (si, is_ready) => {
-//       if (is_ready) {
-//         ready_set.add(si)
-//       } else {
-//         ready_set.delete(si)
-//       }
-//       recheck_ready()
-//     },
-//     make_newline: (si: SingleInput<ParseOutput>) => {
-//       const new_input = single_input(test_id_gen, placeholder, input_instructions, parser, display, self)
-//       siblings.insert_after(si, new_input)
-//       new_input.input.focus()
-//       recheck_ready()
-//     },
-//     remove: (si: SingleInput<ParseOutput>) => {
-//       if (siblings.size() === 1) {
-//         // Don't do it!
-//       } else {
-//         const prev_sibling = siblings.get_previous(si)
-//         if (prev_sibling !== undefined) {
-//           prev_sibling?.input.focus()
-//           prev_sibling?.input.setSelectionRange(0, 0)
-//         } else {
-//           const next_sibling = siblings.get_next(si)
-//           next_sibling?.input.focus()
-//           next_sibling?.input.setSelectionRange(0, 0)
-//         }
-//         siblings.remove(si)
-//         si.watch_group.unwatch()
-//         ready_set.delete(si)
-//         recheck_ready()
-//       }
-//     },
-//     focus_first: () => {
-//       siblings.at(0)?.full.focus()
-//     },
-//     focus_next: (si: SingleInput<ParseOutput>) => {
-//       const next_sibling = siblings.get_next(si)
-//       next_sibling?.input.focus()
-//     },
-//     focus_prev: (si: SingleInput<ParseOutput>) => {
-//       const prev_sibling = siblings.get_previous(si)
-//       prev_sibling?.input.focus()
-//     },
-//   }
-//   return [all_are_ready, self]
-// }
 
 // https://stackoverflow.com/questions/4827044/how-to-detect-mathml-tag-support-mfrac-mtable-from-javascript
 const hasMathMLSupport = () => {
@@ -118,457 +30,6 @@ const hasMathMLSupport = () => {
   div.remove()
   return has_mathml
 }
-
-// const single_input = <ParseOutput extends {}>(
-//   test_id_gen: TestIdGenerator,
-//   placeholder: string,
-//   input_instructions: string,
-//   parser: (text: string) => Res<ParseOutput, string>,
-//   display: (output: ParseOutput) => Element,
-//   callbacks: SingleInputCallbacks<ParseOutput>,
-// ): SingleInput<ParseOutput> => {
-//   const DEFAULT_INPUT_WIDTH = placeholder.length
-//   const i = tel(TestId.single_input.input, 'input', { type: 'input', class: 'text', style: `width: ${DEFAULT_INPUT_WIDTH}ch`, placeholder }) as HTMLInputElement
-//   const parse_error = new Editable<undefined | string>(undefined)
-//   const watch_group = new WatchGroup([])
-//   const constraint = new Editable<ParseOutput | undefined | { error: string }>(undefined)
-//   const info_message = new Editable<string>(Constants.INFO_MESSAGE_EMPTY)
-//   const info_button = el('input', { type: 'button', class: 'info' }) as HTMLButtonElement
-//   const info_element = el('div', { class: 'input-instructions', style: 'white-space: pre-wrap; margin-top: 0.4em;' }, input_instructions)
-//   const info_error_element = el('div', { class: 'error', style: 'white-space: pre-wrap; margin-top: 0.4em;' })
-//   const info_container = el('div', { class: 'info-container' }, info_error_element, info_element)
-//   // const empty_display = el('input', { type: 'button', value: 'ⓘ How can I insert constraints?' })
-//   const constraint_display = el('div', { class: 'constraint' })
-//   // const error_display = el('span', { style: 'color: red; font-style: italic;' }, 'error')
-//   // const body = el('div', {}, i, constraint_display)
-
-//   watch_group.add(info_message.watch((info_message) => {
-//     info_button.value = info_message
-//   })).call()
-
-//   watch_group.add(constraint.watch((c) => {
-//     constraint_display.innerHTML = ''
-//     if (c === undefined) {
-//       callbacks.set_is_ready(self, false)
-//       info_message.set(Constants.INFO_MESSAGE_EMPTY)
-//       info_button.classList.remove('error')
-//       // constraint_display.appendChild(empty_display)
-//     } else if ('error' in c) {
-//       callbacks.set_is_ready(self, false)
-//       info_message.set(Constants.INFO_MESSAGE_ERROR)
-//       info_button.classList.add('error')
-//       // constraint_display.appendChild(error_display)
-//       // error_display.title = c.error
-//     } else {
-//       callbacks.set_is_ready(self, true)
-//       constraint_display.appendChild(display(c))
-//       info_message.set(Constants.INFO_MESSAGE_OKAY)
-//       info_button.classList.remove('error')
-//     }
-//   }))
-
-//   watch_group.add(parse_error.watch((pe) => {
-//     if (pe === undefined) {
-//       i.classList.remove('has-error')
-//     } else {
-//       i.classList.add('has-error')
-//     }
-//   }))
-
-//   i.addEventListener('keydown', (event) => {
-//     if (event.key === 'Enter') {
-//       callbacks.make_newline(self)
-//     } else if (event.key === 'ArrowUp') {
-//       callbacks.focus_prev(self)
-//     } else if (event.key === 'ArrowDown') {
-//       callbacks.focus_next(self)
-//     } else if (event.key === 'Backspace') {
-//       if (i.value.length === 0) {
-//         callbacks.remove(self)
-//       }
-//     }
-//   })
-
-//   i.addEventListener('input', () => {
-//     if (i.value.length > DEFAULT_INPUT_WIDTH) {
-//       i.style.width = `${i.value.length * 1}ch`
-//     } else {
-//       i.style.width = `${DEFAULT_INPUT_WIDTH}ch`
-//     }
-//   })
-
-//   i.addEventListener('input', debounce(Constants.DEFAULT_DEBOUNCE_MS, {
-//     lead: () => {
-//       constraint_display.classList.add('updating')
-//     },
-//     trail: () => {
-//       console.log('INPUT EVENT')
-//       constraint_display.classList.remove('updating')
-//       if (i.value.length === 0) {
-//         parse_error.set(undefined)
-//         constraint.set(undefined)
-//         return
-//       }
-
-//       const [status, parsed] = parser(i.value)
-//       if (!status) {
-//         constraint.set({ error: parsed })
-//         parse_error.set(parsed)
-//       } else {
-//         constraint.set(parsed)
-//         parse_error.set(undefined)
-//       }
-//     },
-//   }))
-
-//   i.addEventListener('focus', () => {
-//     e.classList.add('focused')
-//   })
-
-//   i.addEventListener('blur', () => {
-//     e.classList.remove('focused')
-//   })
-
-//   const close_button = tel(TestId.single_input.close, 'input', { type: 'button', value: '⌫', class: 'close' })
-//   close_button.addEventListener('click', () => {
-//     callbacks.remove(self)
-//   })
-
-//   const newline_button = tel(TestId.single_input.newline, 'input', { type: 'button', value: '⏎', class: 'newline' })
-//   newline_button.addEventListener('click', () => {
-//     callbacks.make_newline(self)
-//   })
-
-//   const e = tel(test_id_gen.gen(), 'div', { class: 'single-input' },
-//     el('div', { style: 'display: flex;' },
-//       el('div', { style: 'display: flex;' },
-//           close_button,
-//           i,
-//           newline_button,
-//           info_button,
-//       ),
-//       constraint_display
-//     ),
-//     info_container,
-//   )
-
-//   e.addEventListener('click', () => {
-//     i.focus()
-//   })
-
-//   const show_info = new Editable(false)
-//   info_button.onclick = () => {
-//     show_info.set(!show_info.get())
-//   }
-
-//   parse_error.watch((error) => {
-//     if (error === undefined) {
-//       info_error_element.style.display = 'none'
-//     } else {
-//       info_error_element.style.display = 'block'
-//       info_error_element.innerHTML = ''
-//       info_error_element.append(`Error: ${error}`)
-//     }
-//   })
-
-//   show_info.watch((show_info) => {
-//     if (show_info) {
-//       info_container.style.display = 'block'
-//     } else {
-//       info_container.style.display = 'none'
-//     }
-//   }).call()
-
-//   const set_text = (text: string) => {
-//     const input_event = new InputEvent('input', {
-//       bubbles: true,
-//       cancelable: true,
-//       inputType: 'insertText',
-//       data: text,
-//     })
-//     i.value = text
-//     i.dispatchEvent(input_event)
-//   }
-
-//   const self: SingleInput<ParseOutput> = { full: e, input: i, constraint, watch_group, set_text }
-//   return self
-// }
-
-// type MultiInput<ParseOutput extends {}> = {
-//   element: HTMLElement
-//   all_constraints: rEditable<ParseOutput[] | undefined>
-//   get_fields: () => string[]
-//   set_fields: (fields: string[]) => void
-//   refresh: () => void
-// }
-
-// const multi_input = <ParseOutput extends {}>(
-//   test_ids: TestId.GenericMultiInputTestIds['multi'],
-//   test_id_gen: TestIdGenerator,
-//   input_placeholder: string,
-//   input_instructions: string,
-//   parser: (text: string) => Res<ParseOutput, string>,
-//   display: (output: ParseOutput) => Element,
-//   block_logic: InputBlockLogic<ParseOutput>,
-// ): MultiInput<ParseOutput> => {
-//   const children = new EditableDLL<SingleInput<ParseOutput>>([])
-//   const [all_are_ready, callbacks] = single_input_callbacks_after(test_id_gen, children, input_placeholder, input_instructions, parser, display)
-//   const first = single_input(test_id_gen, input_placeholder, input_instructions, parser, display, callbacks)
-//   const all_constraints = new Editable<ParseOutput[] | undefined>(undefined)
-//   children.insert_after(undefined, first)
-
-//   const parent = tel(test_ids.id, 'div', { class: 'multi-input' })
-
-//   children.watch_insert((to_insert, lead_sibling) => {
-//     if (lead_sibling === undefined) {
-//       parent.insertAdjacentElement('afterbegin', to_insert.full)
-//     } else {
-//       lead_sibling.full.insertAdjacentElement('afterend', to_insert.full)
-//     }
-//   }).call()
-
-//   children.watch_remove((to_remove) => {
-//     if (children.size() === 1) {
-//       throw new Error('Trying to remove the last element of a list!')
-//     } else {
-//       to_remove.full.remove()
-//     }
-//   })
-
-//   all_are_ready.watch((all_are_ready) => {
-//     console.log('all-are-ready-is-called!')
-//     if (all_are_ready) {
-//       console.log('all-are-ready')
-//       const all_constraints_array: ParseOutput[] = []
-//       for (const si of children) {
-//         const constraint = si.constraint.get()
-//         if (constraint === undefined || 'error' in constraint) {
-//           throw new Error('multi_input.all_are_ready === true but there\'s a constraint that\'s not ready!')
-//         }
-//         all_constraints_array.push(constraint)
-//       }
-//       all_constraints.set(all_constraints_array)
-//     } else {
-//       console.log('all-are-not-ready')
-//       all_constraints.set(undefined)
-//     }
-//   })
-
-//   const get_fields = (): string[] => {
-//     const fields: string[] = []
-//     for (const child of children) {
-//       const f = child.input.value
-//       fields.push(f)
-//     }
-//     return fields
-//   }
-
-//   const set_fields = (fields: string[]) => {
-//     if (fields.length <= children.size()) {
-//       for (const [index, child] of children.entries()) {
-//         if (index < fields.length) {
-//           const f = assert_exists(fields[index], 'fields[index] is undefined!')
-//           child.set_text(f)
-//         } else {
-//           if (child === first) {
-//             child.set_text('')
-//           } else {
-//             children.remove(child)
-//           }
-//         }
-//       }
-//     } else if (fields.length > children.size()) {
-//       let last_child: SingleInput<ParseOutput> | undefined = undefined
-//       for (const [index, child] of children.entries()) {
-//         console.log(child.full)
-//         const f = assert_exists(fields[index], 'fields[index] is undefined!')
-//         child.set_text(f)
-//         last_child = child
-//       }
-
-//       for (let beyond_index = children.size(); beyond_index < fields.length; beyond_index++) {
-//         const f = assert_exists(fields[beyond_index], 'fields[beyond_index] is undefined!')
-//         const new_child = single_input(test_id_gen, input_placeholder, input_instructions, parser, display, callbacks)
-//         console.log(new_child.full)
-//         new_child.set_text(f)
-//         children.insert_after(last_child, new_child)
-//         last_child = new_child
-//       }
-//     }
-//   }
-
-//   const refresh = () => {
-//     for (const child of children) {
-//       child.set_text(child.input.value)
-//     }
-//   }
-
-//   return { element: parent, all_constraints, set_fields, get_fields, refresh }
-// }
-
-// const update_constraints_view = <ParseOutput extends {}>(
-//   view: HTMLElement,
-//   parsed_lines: Res<ParseOutput, string>[],
-//   display: (output: ParseOutput) => Element,
-// ): void => {
-//   view.innerHTML = ''
-//   for (const [status, constraint] of parsed_lines) {
-//     if (status) {
-//       const constraint_view = display(constraint)
-//       view.appendChild(el('div', {}, constraint_view))
-//     } else {
-//       const error_view = el('span', { class: 'error' }, 'Error!')
-//       view.appendChild(el('div', {}, error_view))
-//     }
-//   }
-// }
-
-// const batch_input = <ParseOutput extends {}>(
-//   test_ids: TestId.GenericMultiInputTestIds['batch'],
-//   input_placeholder: string,
-//   input_instructions: string,
-//   parser: (text: string) => Res<ParseOutput, string>,
-//   display: (output: ParseOutput) => Element,
-//   block_logic: InputBlockLogic<ParseOutput>,
-// ): MultiInput<ParseOutput> => {
-//   const PARSE_BUTTON_EMPTY = 'Nothing to parse'  // in_sync = true, contains_error = false
-//   const PARSE_BUTTON_ERROR = 'Fix error before reparsing!'  // contains_error = true
-//   const PARSE_BUTTON_OUT_OF_SYNC = 'Parse'  // in_sync = false
-//   const PARSE_BUTTON_IN_SYNC = 'Up to date!'
-
-//   const in_sync = new Editable(false)
-//   const contains_error = new Editable(false)
-//   const info_toggle = new Editable(false)
-
-//   const info_button = el('input', {type: 'button', value: 'Show input instructions' }) as HTMLButtonElement
-//   const info_container = el('div', { style: 'white-space: pre-wrap; margin-bottom: 0.4em;' },
-//     `Insert a list of [Constraint]s separated by a newline.\n\n${input_instructions}`)
-//   const file_loader = el('input', { type: 'file', value: 'Load input', title: ' ' }) as HTMLInputElement
-//   const pre_button_line = el('div', { class: 'button-line', style: 'margin-bottom: 0.4em;' }, file_loader, info_button)
-//   const parse_button = el('input', { type: 'button', value: '', class: 'button' }) as HTMLButtonElement
-//   const save_button = el('input', { type: 'button', value: 'Save input', class: 'button' }) as HTMLButtonElement
-//   const button_line = el('div', { class: 'button-line' }, parse_button, save_button)
-//   const textbox = tel(test_ids.textbox, 'textarea', { placeholder: input_placeholder, style: 'display: block; border-radius: 0.4em;', rows: '10', cols: '50' }) as HTMLTextAreaElement
-//   const constraints_view = el('div', { style: 'margin-top: 0.4em;' })
-//   const all_constraints = new Editable<ParseOutput[] | undefined>(undefined)
-
-//   const set_state = (in_sync: boolean, contains_error: boolean): void => {
-//     parse_button.disabled = textbox.value === '' || in_sync
-//     save_button.disabled = textbox.value === ''
-
-//     if (textbox.value === '') {
-//       parse_button.value = PARSE_BUTTON_EMPTY
-//     } else if (in_sync && contains_error) {
-//       parse_button.value = PARSE_BUTTON_ERROR
-//     } else if (in_sync && !contains_error) {
-//       parse_button.value = PARSE_BUTTON_IN_SYNC
-//     } else if (!in_sync && contains_error) {
-//       parse_button.value = PARSE_BUTTON_OUT_OF_SYNC
-//     } else if (!in_sync && !contains_error) {
-//       parse_button.value = PARSE_BUTTON_OUT_OF_SYNC
-//     }
-
-//     if (contains_error) {
-//       textbox.classList.add('has-error')
-//     } else {
-//       textbox.classList.remove('has-error')
-//     }
-//   }
-
-//   in_sync.watch((in_sync) => set_state(in_sync, contains_error.get()))
-//   contains_error.watch((contains_error) => set_state(in_sync.get(), contains_error)).call()
-
-//   info_toggle.watch((info_toggle) => {
-//     if (info_toggle) {
-//       info_container.style.display = 'block'
-//     } else {
-//       info_container.style.display = 'none'
-//     }
-//   }).call()
-
-//   info_button.onclick = () => {
-//     info_toggle.set(!info_toggle.get())
-//   }
-
-//   textbox.addEventListener('input', () => {
-//     in_sync.set(false)
-//   })
-
-//   const parse = (): void => {
-//     const textbox_value = textbox.value.trim()
-//     if (textbox_value === '') {
-//       return
-//     }
-
-//     const lines = textbox_value.split('\n')
-//     const parsed_lines = lines.map(parser)
-//     const good_lines: ParseOutput[] = []
-
-//     for (const [status, constraint] of parsed_lines) {
-//       if (status) {
-//         good_lines.push(constraint)
-//       }
-//     }
-
-//     if (good_lines.length === parsed_lines.length) {
-//       // No bad lines let's go!
-//       all_constraints.set(good_lines)
-//       contains_error.set(false)
-//     } else {
-//       all_constraints.set(undefined)
-//       contains_error.set(true)
-//     }
-
-//     update_constraints_view(constraints_view, parsed_lines, display)
-//     in_sync.set(true)
-//   }
-
-//   parse_button.onclick = () => {
-//     parse()
-//   }
-
-//   save_button.onclick = () => {
-//     download(textbox.value, 'constraints.txt', 'text/plain')
-//   }
-
-//   file_loader.onchange = async () => {
-//     const files = assert_exists(file_loader.files, 'file_loader.files is null!')
-//     assert(files.length === 1, `Number of files in file_loader != 1!\nactually: ${files.length}`)
-//     const f = assert_exists(files[0], 'files[0] is null!')
-//     textbox.value = await f.text()
-//     parse()
-//   }
-
-//   const get_fields = (): string[] => {
-//     const lines = textbox.value.split('\n')
-//     return lines
-//   }
-
-//   const set_fields = (fields: string[]) => {
-//     const text = fields.join('\n')
-//     const input_event = new InputEvent('input', {
-//       bubbles: true,
-//       cancelable: true,
-//       inputType: 'insertText',
-//       data: text,
-//     })
-//     textbox.value = fields.join('\n')
-//     textbox.dispatchEvent(input_event)
-//     parse()
-//   }
-
-//   const refresh = () => {
-//     parse()
-//   }
-
-//   const element = tel(test_ids.id, 'div', { class: 'common-element batch-input' },
-//     pre_button_line,
-//     info_container,
-//     textbox,
-//     button_line,
-//     constraints_view)
-//   return { element, all_constraints, get_fields, set_fields, refresh }
-// }
 
 const display_polynomial_coefficient = (c: bigint): Node => {
   if (c < 0n) {
@@ -629,10 +90,84 @@ const display_polynomial = (coefficients: bigint[]): Node => {
   return final_node
 }
 
-// Helper functions for simplifying quadratic roots. Everything is done in
-// BigInt: Z3's coefficients can exceed what a double holds exactly, and the
-// displayed radical must equal the root, not approximate it.
+// --- exact number helpers ---
+// Helper functions for simplifying quadratic roots and for decimal
+// approximations. Everything is done in BigInt: Z3's coefficients can exceed
+// what a double holds exactly, the displayed radical must equal the root, not
+// approximate it, and a decimal shown beside it must be right in every digit.
+//
+// Everything down to the "end of exact number helpers" line uses nothing from
+// the rest of this file. src/review_ui_main.spec.ts compiles that stretch on
+// its own to unit-test it (this file builds the page when imported, so it
+// cannot be imported by a unit test). Keep it self-contained.
 const big_abs = (n: bigint): bigint => n < 0n ? -n : n
+
+// Floor of the square root of a non-negative integer, by Newton's iteration
+// in BigInt. The number of steps grows with the logarithm of the size of n.
+// (A floating-point first guess corrected in steps of 1 took time
+// proportional to the square root of n for large n, and failed outright
+// above the range of a double.)
+const integer_sqrt = (n: bigint): bigint => {
+  if (n < 2n) return n
+  // 2^ceil(bits / 2) is at least the square root, and the iteration then
+  // decreases to its floor.
+  let x = 1n << BigInt((n.toString(2).length + 1) >> 1)
+  for (;;) {
+    const y = (x + n / x) >> 1n
+    if (y >= x) return x
+    x = y
+  }
+}
+
+const DECIMAL_PLACES = 4
+const DECIMAL_SCALE = 10n ** BigInt(DECIMAL_PLACES)
+// From here up, Number.prototype.toFixed switches to exponent notation too.
+const SCIENTIFIC_FROM = 10n ** 21n
+
+// floor(n / d + 1/2) for n >= 0, d > 0.
+const rounded_quotient = (n: bigint, d: bigint): bigint => (2n * n + d) / (2n * d)
+
+// Decimal text of the exact rational n / d (d not zero), computed in BigInt
+// so that no size of numerator or denominator can overflow or lose digits.
+// Four decimals, as Number.prototype.toFixed(4) gives. Exponent notation
+// (four decimals of mantissa) is used where four decimals would show no
+// significant digit, i.e. for a nonzero value that would read 0.0000, and
+// for values of 1e21 or more.
+const rational_to_decimal_text = (n: bigint, d: bigint): string => {
+  const sign = (n < 0n) !== (d < 0n) && n !== 0n ? '-' : ''
+  const a = big_abs(n)
+  const b = big_abs(d)
+  if (a === 0n) {
+    return `0.${'0'.repeat(DECIMAL_PLACES)}`
+  }
+  const fixed = rounded_quotient(a * DECIMAL_SCALE, b)
+  if (fixed !== 0n && a < b * SCIENTIFIC_FROM) {
+    const digits = fixed.toString().padStart(DECIMAL_PLACES + 1, '0')
+    return `${sign}${digits.slice(0, -DECIMAL_PLACES)}.${digits.slice(-DECIMAL_PLACES)}`
+  }
+  // The exponent e has 10^e <= a / b < 10^(e + 1). Counting digits gives it
+  // to within one.
+  const at_least_power_of_ten = (e: number): boolean =>
+    e >= 0 ? a >= b * 10n ** BigInt(e) : a * 10n ** BigInt(-e) >= b
+  let exponent = a.toString().length - b.toString().length
+  if (!at_least_power_of_ten(exponent)) {
+    exponent -= 1
+  }
+  let mantissa = exponent >= 0
+    ? rounded_quotient(a * DECIMAL_SCALE, b * 10n ** BigInt(exponent))
+    : rounded_quotient(a * DECIMAL_SCALE * 10n ** BigInt(-exponent), b)
+  if (mantissa >= 10n * DECIMAL_SCALE) {
+    // Rounding carried to 10.0000.
+    mantissa = DECIMAL_SCALE
+    exponent += 1
+  }
+  const digits = mantissa.toString()
+  return `${sign}${digits.slice(0, 1)}.${digits.slice(1)}e${exponent < 0 ? '-' : '+'}${Math.abs(exponent)}`
+}
+
+// The decimal text of minus the value (zero stays unsigned).
+const negate_decimal_text = (text: string): string =>
+  text.startsWith('-') ? text.slice(1) : /[1-9]/.test(text.split('e')[0]) ? `-${text}` : text
 
 const gcd = (a: bigint, b: bigint): bigint => {
   a = big_abs(a)
@@ -646,15 +181,6 @@ const gcd = (a: bigint, b: bigint): bigint => {
 }
 
 const gcd3 = (a: bigint, b: bigint, c: bigint): bigint => gcd(gcd(a, b), c)
-
-// Floor of the square root of a non-negative integer.
-const integer_sqrt = (n: bigint): bigint => {
-  if (n < 2n) return n
-  let x = BigInt(Math.floor(Math.sqrt(Number(n))))
-  while (x * x > n) x -= 1n
-  while ((x + 1n) * (x + 1n) <= n) x += 1n
-  return x
-}
 
 // Trial division stops here so a huge discriminant cannot freeze the page.
 const SQUARE_FACTOR_TRIAL_LIMIT = 100_000n
@@ -686,17 +212,38 @@ type SimplifiedQuadratic = {
   numeratorSqrtCoeff: bigint
   squareFree: bigint
   denominator: bigint
-  decimalValue: number
+  // Decimal approximation of the value (see rational_to_decimal_text).
+  decimalText: string
 }
 
-// Decimal value of root number `index` (1 = smaller, 2 = larger) of ax² + bx + c.
-const quadratic_root_decimal = (a: number, b: number, c: number, index: number): number => {
-  const sign = index === 1 ? -1 : 1
-  return (-b + sign * Math.sqrt(b * b - 4 * a * c)) / (2 * a)
+// Decimal text of (constant + sqrt_coeff * √radicand) / denominator, with
+// denominator > 0 and radicand >= 0. The square root is taken in BigInt with
+// enough extra digits that the result is right even when the two terms nearly
+// cancel (a double loses every digit there).
+const quadratic_decimal_text = (constant: bigint, sqrt_coeff: bigint, radicand: bigint, denominator: bigint): string => {
+  const under_root = sqrt_coeff * sqrt_coeff * radicand
+  // |constant + sqrt_coeff√radicand| is at least 1 / (|constant| + |sqrt_coeff|√radicand)
+  // when it is not zero, so this many digits beyond the larger term leave
+  // about twelve correct significant digits.
+  const digits = Math.max(big_abs(constant).toString().length, Math.ceil(under_root.toString().length / 2)) + 12
+  const scale = 10n ** BigInt(digits)
+  const scaled_root = integer_sqrt(under_root * scale * scale)
+  const numerator = constant * scale + (sqrt_coeff < 0n ? -scaled_root : scaled_root)
+  return rational_to_decimal_text(numerator, denominator * scale)
 }
 
-// Simplify (-b ± √(b² - 4ac)) / 2a
+// Simplify root number `index` (1 = smaller, 2 = larger) of ax² + bx + c.
 const simplifyQuadraticRoot = (a: bigint, b: bigint, c: bigint, index: number): SimplifiedQuadratic => {
+  // The root numbering below (index 1 takes -√) is for a positive leading
+  // coefficient. Negating all three coefficients keeps the roots.
+  if (a < 0n) {
+    a = -a
+    b = -b
+    c = -c
+  }
+  if (a === 0n) {
+    throw new Error('Leading coefficient is zero - not a quadratic')
+  }
   const discriminant = b * b - 4n * a * c
   if (discriminant < 0n) {
     throw new Error('Negative discriminant - complex roots')
@@ -705,18 +252,11 @@ const simplifyQuadraticRoot = (a: bigint, b: bigint, c: bigint, index: number): 
   const [sqrtFactor, squareFree] = extractPerfectSquare(discriminant)
   // √discriminant = sqrtFactor * √squareFree
 
-  // Root is (-b ± sqrtFactor * √squareFree) / (2a)
+  // Root is (-b ± sqrtFactor * √squareFree) / (2a), and 2a is positive.
   const sign = index === 1 ? -1n : 1n
   let numeratorConstant = -b
   let numeratorSqrtCoeff = sign * sqrtFactor
   let denominator = 2n * a
-
-  // Handle negative denominator (keep it positive)
-  if (denominator < 0n) {
-    numeratorConstant = -numeratorConstant
-    numeratorSqrtCoeff = -numeratorSqrtCoeff
-    denominator = -denominator
-  }
 
   // Find GCD and simplify
   const g = gcd3(numeratorConstant, numeratorSqrtCoeff, denominator)
@@ -726,16 +266,16 @@ const simplifyQuadraticRoot = (a: bigint, b: bigint, c: bigint, index: number): 
     denominator /= g
   }
 
-  // Approximate value, computed from the simplified exact form.
-  const decimalValue = (Number(numeratorConstant) + Number(numeratorSqrtCoeff) * Math.sqrt(Number(squareFree))) / Number(denominator)
+  const decimalText = quadratic_decimal_text(numeratorConstant, numeratorSqrtCoeff, squareFree, denominator)
 
-  return { numeratorConstant, numeratorSqrtCoeff, squareFree, denominator, decimalValue }
+  return { numeratorConstant, numeratorSqrtCoeff, squareFree, denominator, decimalText }
 }
+// --- end of exact number helpers ---
 
 const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
   const quad_root_to_display = (aCoeff: bigint, bCoeff: bigint, cCoeff: bigint, index: number): Node => {
     assert(index === 1 || index === 2, `Expected root-obj index to equal 1 or 2!\nactual: ${index}`)
-    const { numeratorConstant, numeratorSqrtCoeff, squareFree, denominator, decimalValue } =
+    const { numeratorConstant, numeratorSqrtCoeff, squareFree, denominator, decimalText } =
       simplifyQuadraticRoot(aCoeff, bCoeff, cCoeff, index)
 
     // Special case: discriminant is a perfect square (squareFree === 1) - result is rational
@@ -783,7 +323,7 @@ const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
     // Add decimal approximation
     const approx = math_el('mrow', {},
       math_el('mo', { style: 'padding-left: 0.3em' }, '≈'),
-      math_el('mn', {}, decimalValue.toFixed(4)))
+      math_el('mn', {}, decimalText))
 
     return math_el('mrow', {}, exactForm, approx)
   }
@@ -803,8 +343,7 @@ const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
       }
       return quad_root_to_display(extractValue(ma.a), extractValue(ma.b), extractValue(ma.c), ma.index)
     } else if (ma.tag === 'unknown') {
-      return math_el('mtext', {}, s_to_string(ma.s))
-      // return math_el('mtext', {}, 'something!')
+      return math_el('mtext', {}, unevaluated_value_text(ma.s))
     } else if (ma.tag === 'generic-root-obj') {
       const coefficients = exact_coefficients(ma)
       if (ma.degree === 2) {
@@ -814,8 +353,6 @@ const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
           coefficients[2],
           ma.index)
       }
-      // return sub({ tag: 'unknown', s: ['root-obj', poly_s(ma.coefficients), ma.index.toString()] })
-      // return math_el('mtext', {}, model_assignment_output_to_string(ma))
       return math_el('mrow', {}, math_el('mtext', {}, `Root #${ma.index} of `), math_el('mpadded', { lspace: '0.2em' }, display_polynomial(coefficients)))
     } else {
       return fallthrough('model_assignment_to_display', ma)
@@ -830,7 +367,6 @@ const truth_table_display = (tt: TruthTable): HTMLElement => {
   // One column per sentence-letter
   // Header has the form "A1 | A2 | ... | An | a_i | Assignment"
 
-  // const model_assignments = await model_to_assignments(ctx, z3_model)
   const body = el('tbody', {})
   const head_row = el('tr', {})
   const head = el('thead', {}, head_row)
@@ -911,51 +447,18 @@ const variables_display = (variable_assignments: Record<string, ModelAssignmentO
 const has_variables = (variable_assignments: Record<string, ModelAssignmentOutput>): boolean =>
   Object.keys(variable_assignments).length > 0
 
-// const simple_options_display = <const Options extends string[]>(test_id_prefix: string, options: Options, def: Options[NumericKeys<Options>]): { element: HTMLElement, options: Editable<Options[NumericKeys<Options>]> } => {
-//   const element = tel(TestId.mode_select_id, 'div', {})
-//   const opts = new Editable<Options[NumericKeys<Options>]>(def)
-//   const options_map = new Map<Options[keyof Options], { element: HTMLButtonElement }>()
-
-//   for (const o of options) {
-//     const oe = tel(TestId.mode_select_button(test_id_prefix, o), 'input', { type: 'button', value: o, class: 'button' }, o) as HTMLButtonElement
-//     options_map.set(o as any, { element: oe })
-//     element.appendChild(oe)
-
-//     oe.onclick = () => {
-//       opts.set(o as any)
-//     }
-//   }
-
-//   opts.watch((o) => {
-//     for (const [other_o, { element: other_element }] of options_map.entries()) {
-//       other_element.disabled = o === other_o
-//     }
-//   }).call()
-
-//   return { element, options: opts }
-// }
-
-// type ModelFinderState =
-//   | { tag: 'waiting' }
-//   | { tag: 'looking', truth_table: TruthTable }
-//   | { tag: 'sat', truth_table: TruthTable, model: Model, assignments: Record<number, ModelAssignmentOutput> }
-//   | { tag: 'unsat', truth_table: TruthTable }
-//   | { tag: 'unknown' }
-//   | { tag: 'invalidated', last: { truth_table: TruthTable } }
-
 type ModelFinderState2 =
   | { tag: 'waiting' }
   | { tag: 'looking', truth_table: TruthTable, abort_controller: AbortController }
-  // `timed_out_after_seconds` is set when the solver gave up at the time limit.
-  | { tag: 'finished', truth_table: TruthTable, solver_output: PrSATResult, timed_out_after_seconds?: number }
-  // | { tag: 'invalidated', last: { truth_table: TruthTable } }
+  // `timed_out_after_seconds`: the search ended because the time limit ran
+  // out. `cancelled_by_user`: it ended because Cancel was pressed.
+  | { tag: 'finished', truth_table: TruthTable, solver_output: PrSATResult, timed_out_after_seconds?: number, cancelled_by_user?: true }
   | { tag: 'invalidated', last: ModelFinderState2 }
   | { tag: 'exception', message: string }
 
 type ModelFinderDisplay = {
   element: HTMLElement
   state: rEditable<ModelFinderState2>
-  // start_search: (ctx: Context, constraints: Constraint[], is_regular: boolean) => Promise<void>
   start_search_solver: (solver: WrappedSolver, constraints: Constraint[], is_regular: boolean) => Promise<void>
   invalidate: () => void
 }
@@ -968,90 +471,60 @@ const display_constraint_or_real_expr = (e: ConstraintOrRealExpr, wrap_in_math_e
   }
 }
 
-// const evaluate_constraint_or_real_expr = (tt: TruthTable, state_values: Record<number, number>, e: ConstraintOrRealExpr): Res<boolean | number, EvaluationError> => {
-//   if (e.tag === 'constraint') {
-//     return evaluate_constraint_2(tt, state_values, e.constraint)
-//   } else if (e.tag === 'real_expr') {
-//     return evaluate_real_expr_2(tt, state_values, e.real_expr)
-//   } else {
-//     const check: Equiv<typeof e, never> = true
-//     void check
-//     throw new Error('evaluate_constraint_or_real_expr fallthrough')
-//   }
-// }
-
-// const value_to_string = (value: boolean | number): string => {
-//   if (typeof value === 'boolean') {
-//     return value ? '⊤' : '⊥'
-//   } else if (typeof value === 'number') {
-//     return value.toString()
-//   } else {
-//     const check: Equiv<typeof value, never> = true
-//     void check
-//     throw new Error('value_to_string fallthrough')
-//   }
-// }
-
-// const undeclared_variables_string = (vlists: VariableLists): string => {
-//   let result = 'Undeclared variables: '
-//   if (vlists.real.length === 0 && vlists.sentence.length === 0) {
-//     return 'Undeclared variables!'
-//   }
-
-//   if (vlists.real.length > 0) {
-//     result += vlists.real.join(', ')
-//     if (vlists.sentence.length > 0) {
-//       result += ', '
-//     }
-//   }
-//   if (vlists.sentence.length > 0) {
-//     result += vlists.sentence.map(sentence_to_string).join(', ')
-//   }
-
-//   return result
-// }
-
-// const constraint_to_real_expr_result_to_html = (e: Res<boolean | number, EvaluationError>): Element => {
-//   const [status, value] = e
-//   if (status) {
-//     return math_el('mtext', {}, value_to_string(value))
-//   } else if (value.tag === 'div0') {
-//     return math_el('mtext', { class: 'error' }, 'Division by 0!')
-//   } else if (value.tag === 'undeclared-vars') {
-//     return math_el('mtext', { class: 'error' }, undeclared_variables_string(value.vars))
-//   } else {
-//     return fallthrough('constraint_to_real_expr_result_to_html', value)
-//   }
-// }
-
 type ModelEvaluator = {
   element: HTMLElement
-  // multi_input: MultiInput<ConstraintOrRealExpr>
   refresh: () => Promise<void>
 }
 
-// Numeric value of a model assignment, for decimal display. Undefined when no
-// float value is extractable (e.g. roots of degree > 2 polynomials).
-const model_assignment_to_number = (ma: ModelAssignmentOutput): number | undefined => {
+// The exact rational value n / d of a model assignment built from integer or
+// decimal literals, negation and division. Undefined for anything else (an
+// irrational root) and for a zero denominator.
+const model_assignment_to_rational = (ma: ModelAssignmentOutput): { n: bigint, d: bigint } | undefined => {
   if (ma.tag === 'literal') {
-    return ma.value
-  } else if (ma.tag === 'negative') {
-    const inner = model_assignment_to_number(ma.inner)
-    return inner === undefined ? undefined : -inner
-  } else if (ma.tag === 'rational') {
-    const n = model_assignment_to_number(ma.numerator)
-    const d = model_assignment_to_number(ma.denominator)
-    return n === undefined || d === undefined || d === 0 ? undefined : n / d
-  } else if (ma.tag === 'root-obj') {
-    const a = model_assignment_to_number(ma.a)
-    const b = model_assignment_to_number(ma.b)
-    const c = model_assignment_to_number(ma.c)
-    if (a === undefined || b === undefined || c === undefined) {
+    // The exact digits, not the double in `value`.
+    const match = /^([0-9]+)(?:\.([0-9]+))?$/.exec(literal_text(ma))
+    if (match === null) {
       return undefined
     }
-    return quadratic_root_decimal(a, b, c, ma.index)
+    const fraction_digits = match[2] ?? ''
+    return { n: BigInt(`${match[1]}${fraction_digits}`), d: 10n ** BigInt(fraction_digits.length) }
+  } else if (ma.tag === 'negative') {
+    const inner = model_assignment_to_rational(ma.inner)
+    return inner === undefined ? undefined : { n: -inner.n, d: inner.d }
+  } else if (ma.tag === 'rational') {
+    const numerator = model_assignment_to_rational(ma.numerator)
+    const denominator = model_assignment_to_rational(ma.denominator)
+    if (numerator === undefined || denominator === undefined || denominator.n === 0n) {
+      return undefined
+    }
+    return { n: numerator.n * denominator.d, d: numerator.d * denominator.n }
+  } else {
+    return undefined
+  }
+}
+
+// Decimal text of a model assignment, for the Decimals view. Undefined when
+// there is none to give (roots of polynomials of degree above 2), in which
+// case the exact form stays on screen.
+const model_assignment_to_decimal_text = (ma: ModelAssignmentOutput): string | undefined => {
+  const rational = model_assignment_to_rational(ma)
+  if (rational !== undefined) {
+    return rational_to_decimal_text(rational.n, rational.d)
+  } else if (ma.tag === 'negative') {
+    const inner = model_assignment_to_decimal_text(ma.inner)
+    return inner === undefined ? undefined : negate_decimal_text(inner)
+  } else if (ma.tag === 'root-obj') {
+    const [a, b, c] = [ma.a, ma.b, ma.c].map(model_assignment_to_rational)
+    if (a === undefined || b === undefined || c === undefined || a.d !== 1n || b.d !== 1n || c.d !== 1n || a.n === 0n || b.n * b.n - 4n * a.n * c.n < 0n) {
+      return undefined
+    }
+    return simplifyQuadraticRoot(a.n, b.n, c.n, ma.index).decimalText
   } else if (ma.tag === 'generic-root-obj' && ma.degree === 2) {
-    return quadratic_root_decimal(ma.coefficients[0], ma.coefficients[1], ma.coefficients[2], ma.index)
+    const [a, b, c] = exact_coefficients(ma)
+    if (a === 0n || b * b - 4n * a * c < 0n) {
+      return undefined
+    }
+    return simplifyQuadraticRoot(a, b, c, ma.index).decimalText
   } else {
     return undefined
   }
@@ -1060,9 +533,9 @@ const model_assignment_to_number = (ma: ModelAssignmentOutput): number | undefin
 const fancy_evaluator_result_to_display = (output: FancyEvaluatorOutput, decimals: boolean = false): Node => {
   if (output.tag === 'result') {
     if (decimals) {
-      const value = model_assignment_to_number(output.result)
-      if (value !== undefined) {
-        return math_el('mn', {}, value.toFixed(4))
+      const decimal_text = model_assignment_to_decimal_text(output.result)
+      if (decimal_text !== undefined) {
+        return math_el('mn', {}, decimal_text)
       }
     }
     return model_assignment_display(output.result)
@@ -1085,13 +558,16 @@ const fancy_evaluator_result_to_display = (output: FancyEvaluatorOutput, decimal
     return math_el('mtext', { class: 'error' }, `Undeclared variables: ${fv_str}`)
   } else if (output.tag === 'div0') {
     return math_el('mtext', { class: 'error' }, Constants.DIV0)
+  } else if (output.tag === 'not-evaluated') {
+    // No value is known (time ran out, Z3 left it undecided, or the solver
+    // was restarted). `message` completes the sentence "This ...".
+    return math_el('mtext', { class: 'error' }, `This ${output.message}.`)
   } else {
     return fallthrough('fancy_evaluator_result_to_display', output)
   }
 }
 
 const model_evaluators = (
-  // z3_state_box: Editable<Z3ContextState>,
   state_box: Editable<ModelFinderState2>,
   model_assignments: rEditable<{ truth_table: TruthTable, values: Record<number, ModelAssignmentOutput> } | undefined>,
 ): ModelEvaluator => {
@@ -1118,15 +594,6 @@ const model_evaluators = (
 
       const result = await solve_result.evaluate(tt, e)
 
-      // // Weird that we're evaluating in a display function but I don't care.
-      // // const result = evaluate_constraint_or_real_expr(assignments.truth_table, assignments.values, e)
-      // const z3_state = z3_state_box.get()
-      // if (z3_state.tag !== 'ready') {
-      //   throw new Error('Trying to evaluate model that isn\'t ready!')
-      // }
-      // // const result = await fancy_evaluate_constraint_or_real_expr(z3_state.ctx, assignments.solver, assignments.truth_table, e)  // Could throw!
-      // const result = await fancy_evaluate_constraint_or_real_expr(z3_state.ctx, assignments.model, assignments.truth_table, e)  // Could throw!
-      // const result_html = constraint_to_real_expr_result_to_html(result)
       const result_html = fancy_evaluator_result_to_display(result, show_decimals.get())
       return math_el('math', {},
         d,
@@ -1135,19 +602,10 @@ const model_evaluators = (
     }
   }
 
-  // const mi = generic_multi_input(
-  //   TestId.generic_multi_input('eval'),
-  //   TestId.single_input.eval,
-  //   Constants.EVALUATOR_INPUT_PLACEHOLDER,
-  //   Constants.BATCH_EVALUATOR_INPUT_PLACEHOLDER,
-  //   Constants.CONSTRAINT_OR_REAL_EXPR_INPUT_INSTRUCTIONS,
-  //   parse_constraint_or_real_expr,
-  //   display_constraint_or_real_expr_with_evaluation)
   const test_ids = TestId.generic_multi_input('eval')
   const eval_block = new InputBlockLogic<ConstraintOrRealExpr, SplitInput>(
     parse_constraint_or_real_expr,
-    // (logic) => split_input(logic, display_constraint_or_real_expr_with_evaluation, Constants.EVALUATOR_INPUT_PLACEHOLDER, TestId.single_input.eval))
-    (logic) => split_input(logic, display_constraint_or_real_expr_with_evaluation, Constants.EVALUATOR_INPUT_PLACEHOLDER, test_ids.split))
+    (logic) => split_input(logic, display_constraint_or_real_expr_with_evaluation, Constants.EVALUATOR_INPUT_PLACEHOLDER, test_ids.split, Constants.CONSTRAINT_OR_REAL_EXPR_INPUT_INSTRUCTIONS))
   const decimals_button = el('input', { type: 'button', value: 'Decimals', style: 'margin-left: 0.4em;' }) as HTMLButtonElement
   decimals_button.onclick = () => {
     show_decimals.set(!show_decimals.get())
@@ -1172,7 +630,7 @@ const model_evaluators = (
   })
 
   const element = el('div', { class: 'model-evaluators' },
-    el('div', { style: 'margin-bottom: 0.4em;' }, 'Evaluate model'),
+    el('h2', { style: 'font-size: 1em; font-weight: normal; margin: 0 0 0.4em 0;' }, 'Evaluate model'),
     mi.element,
   )
   return { element, refresh  }
@@ -1205,49 +663,58 @@ const seconds_to_time_string = (total_seconds: number) => {
     split_str.push(`${seconds}s`)
   }
 
-  return split_str.join(', ')
+  return split_str.length === 0 ? '0s' : split_str.join(', ')
 }
 
-const timeout = (timeout_ms: Editable<number>) => {
-  const MIN_SECS = 1
-  const MAX_SECS = 3600
+// Whole seconds meant by the text of the Timeout box, kept inside the allowed
+// range. Number() reads every form a number box accepts ('1e2' is 100, where
+// parseInt read 1); an empty or unreadable box means the default.
+const TIMEOUT_MIN_SECS = 1
+const TIMEOUT_MAX_SECS = 3600
+const timeout_seconds_from_text = (text: string, default_secs: number): number => {
+  const parsed = text.trim() === '' ? NaN : Number(text)
+  const seconds = Number.isFinite(parsed) ? Math.round(parsed) : default_secs
+  return Math.max(TIMEOUT_MIN_SECS, Math.min(seconds, TIMEOUT_MAX_SECS))
+}
+
+// `sync` makes the box and `timeout_ms` agree: it normalizes what the box
+// shows and stores that value. It runs on 'change', and again wherever the box
+// can have changed without a 'change' event (see sync_controls).
+const timeout = (timeout_ms: Editable<number>): { element: HTMLElement, sync: () => void } => {
   const default_secs = Math.round(timeout_ms.get() / 1000)
 
-  const si = tel(TestId.timeout.seconds, 'input', { style: 'margin-right: 0.5ch; width: 5ch;', type: 'number', min: MIN_SECS.toString(), max: MAX_SECS.toString(), value: default_secs.toString() }) as HTMLInputElement
+  const si = tel(TestId.timeout.seconds, 'input', { style: 'margin-right: 0.5ch; width: 5ch;', type: 'number', min: TIMEOUT_MIN_SECS.toString(), max: TIMEOUT_MAX_SECS.toString(), value: default_secs.toString(), autocomplete: 'off' }) as HTMLInputElement
 
-  const set_timeout_ms = () => {
-    const parsed = parseInt(si.value)
-    const s = Number.isFinite(parsed) ? parsed : default_secs
-    timeout_ms.set(s * 1000)
+  const sync = () => {
+    const seconds = timeout_seconds_from_text(si.value, default_secs)
+    if (si.value !== seconds.toString()) {
+      si.value = seconds.toString()
+    }
+    if (timeout_ms.get() !== seconds * 1000) {
+      timeout_ms.set(seconds * 1000)
+    }
   }
 
-  si.onchange = () => {
-    const parsed = parseInt(si.value)
-    const bounded = Number.isFinite(parsed) ? parsed : default_secs
-    const value = Math.max(MIN_SECS, Math.min(bounded, MAX_SECS))
-    si.value = value.toString()
-    set_timeout_ms()
-  }
+  si.onchange = sync
 
-  return tel(TestId.timeout.id, 'div', { style: 'display: inline;' },
+  const element = tel(TestId.timeout.id, 'div', { style: 'display: inline;' },
     el('label', {}, si, 'seconds'),
   )
+  return { element, sync }
 }
 
-const timeout_countdown = (timeout_seconds: Editable<number>, at_zero: () => void): { cancel: () => void } => {
+// Counts the displayed seconds down to zero and stops there. It is display
+// only: ending a search at its time limit is the solver's job, and the page's
+// last resort is the separate backstop in model_finder_display.
+const timeout_countdown = (timeout_seconds: Editable<number>): { cancel: () => void } => {
   assert(timeout_seconds.get() >= 0, 'Start of timeout countdown is < 0 for some reason!')
-  if (timeout_seconds.get() <= 0) {
-    at_zero()
-  }
 
   const cancel = () => {
     clearInterval(interval)
   }
 
   const interval = setInterval(() => {
-    // console.log('THIS INTERVAL IS HITTING', timeout_seconds.get())
     if (timeout_seconds.get() <= 0) {
-      at_zero()
       cancel()
     } else {
       timeout_seconds.set(timeout_seconds.get() - 1)
@@ -1257,8 +724,8 @@ const timeout_countdown = (timeout_seconds: Editable<number>, at_zero: () => voi
   return { cancel }
 }
 
-const timeout_element = (timeout_seconds: Editable<number>): { element: HTMLElement, start: (timeout: number, at_zero: () => void) => void, cancel: () => void } => {
-  const e = el('span', {}, seconds_to_time_string(timeout_seconds.get()))
+const timeout_element = (timeout_seconds: Editable<number>): { element: HTMLElement, start: (timeout: number) => void, cancel: () => void } => {
+  const e = el('span', { 'aria-hidden': 'true' }, seconds_to_time_string(timeout_seconds.get()))
   timeout_seconds.watch((seconds_left) => {
     e.innerHTML = ''
     e.append(seconds_to_time_string(seconds_left))
@@ -1268,11 +735,10 @@ const timeout_element = (timeout_seconds: Editable<number>): { element: HTMLElem
 
   return {
     element: e,
-    start: (timeout: number, at_zero: () => void) => {
+    start: (timeout: number) => {
+      countdown?.cancel()
       timeout_seconds.set(timeout)
-      countdown = timeout_countdown(timeout_seconds, () => {
-        at_zero()
-      })
+      countdown = timeout_countdown(timeout_seconds)
     },
     cancel: () => {
       countdown?.cancel()
@@ -1280,41 +746,78 @@ const timeout_element = (timeout_seconds: Editable<number>): { element: HTMLElem
   }
 }
 
+// "Save table as image": the image library's canvas is at most this many
+// pixels a side. A table taller than this on the page cannot be saved at one
+// image pixel per page pixel. A plain row is about 43 pixels tall, which puts
+// the limit near 380 rows: 8 sentence letters (256 rows) fit, 9 do not.
+const TABLE_IMAGE_MAX_SIDE_PX = 16384
+const TABLE_IMAGE_ROWS_THAT_FIT = 256
+
+// The translated constraints are written out on the page only up to this
+// many states (8 sentence letters). Past it each one is a quotient of sums of
+// hundreds or thousands of states: for 12 letters the panel held 230,000
+// elements and froze the page for seconds. They are then rendered on request,
+// and "Save translated constraints" always has them all.
+const TRANSLATED_SHOWN_MAX_STATES = 256
+
+// How long after the time limit the page itself ends a search that the solver
+// has not ended. The solver normally reports the limit within about a second
+// and a half of it; this only catches a solver that fails to.
+const TIME_LIMIT_BACKSTOP_MS = 5000
+
+// What to show when Z3 itself died (stack overflow, out of memory, abort):
+// the solver's message then starts with SOLVER_FAILED_PREFIX. Undefined for
+// any other message.
+const solver_failure_text = (message: string): string | undefined => {
+  if (!message.startsWith(SOLVER_FAILED_PREFIX)) {
+    return undefined
+  }
+  const reason = message.trim()
+  const sentence = /[.!?]$/.test(reason) ? reason : `${reason}.`
+  return `${sentence} Try a smaller problem; the solver has been restarted.`
+}
+
+// Whether the state is a search that ended because Z3 itself died, which the
+// status line then reports (see solver_failure_text).
+const is_solver_failure = (state: ModelFinderState2): boolean =>
+  state.tag === 'exception' ? solver_failure_text(state.message) !== undefined
+  : state.tag === 'finished' && state.solver_output.solver_output.status === 'exception' && solver_failure_text(state.solver_output.solver_output.message) !== undefined
+
 const model_finder_display = (constraint_block: InputBlockLogic<Constraint, SplitInput>): ModelFinderDisplay => {
-  // const state = new Editable<ModelFinderState>({ tag: 'waiting' })
   const state2 = new Editable<ModelFinderState2>({ tag: 'waiting' })
   const model_container = el('div', { class: 'model-container' })
-  const state_display = tel(TestId.state_display_id, 'div', {})
+  // role="status" makes screen readers announce the line whenever it changes
+  // (search started, result, cancelled). The countdown inside it is hidden
+  // from them, or it would be read out every second.
+  const state_display = tel(TestId.state_display_id, 'div', { role: 'status', 'aria-live': 'polite' })
   const status_container = el('div', { style: 'margin-top: 0.4em;' }, state_display)
-  const left_side = el('div', { style: 'border-right: solid gainsboro; padding-right: 1em;' },
+  // Set when a search is started with the keyboard focus on Find Model, which
+  // disables itself for the search and so loses the focus.
+  let return_focus_to_find_model = false
+  const left_side = el('div', { class: 'model-left' },
     model_container,
   )
-  // const z3_state = new Editable<Z3ContextState>({ tag: 'loading' })
   const z3_state2 = new Editable<Z3SolverState>({ tag: 'loading' })
-  // const model_assignments = new Editable<{ truth_table: TruthTable, model: Model, values: Record<number, ModelAssignmentOutput> } | undefined>(undefined)
   const model_assignments2 = new Editable<{ truth_table: TruthTable, values: Record<number, ModelAssignmentOutput> } | undefined>(undefined)
-  // const evaluators = model_evaluators(z3_state, model_assignments)
   const evaluators = model_evaluators(state2, model_assignments2)
   const right_side = el('div', {},
     // evaluators.element,  // Will be added in the state watcher.
   )
-  const split_view = el('div', { style: 'display: flex; margin-top: 0.4em;' },
+  const split_view = el('div', { class: 'model-split' },
     left_side,
     right_side,
   )
-  const constraints_view = el('div', { style: 'margin-top: 0.4em;' })
+  const constraints_view = el('div', { class: 'translated-constraints', style: 'margin-top: 0.4em;' })
 
   const generate_button = tel(TestId.find_model, 'input', { type: 'button', value: Constants.FIND_MODEL_BUTTON_LABEL, class: 'generate' }) as HTMLButtonElement
   const cancel_button = tel(TestId.cancel_id, 'input', { type: 'button', value: Constants.CANCEL_BUTTON_LABEL, style: 'margin-top: 0.4em;' }) as HTMLButtonElement
   const z3_status_container = tel(TestId.z3_status, 'div', { style: 'margin-bottom: 0.4em;' })
   const is_regular = new Editable(false)
-  const regular_toggle = tel(TestId.regular_toggle, 'input', { type: 'checkbox', style: 'margin-left: 0.4em;' }, 'Regular') as HTMLInputElement
+  const regular_toggle = tel(TestId.regular_toggle, 'input', { type: 'checkbox', style: 'margin-left: 0.4em;', autocomplete: 'off' }, 'Regular') as HTMLInputElement
   const timeout_ms = new Editable(Constants.DEFAULT_SOLVE_TIMEOUT_MS)
-  const timeout_input = timeout(timeout_ms)
+  const { element: timeout_input, sync: sync_timeout } = timeout(timeout_ms)
   const generate_line = el('div', { style: 'display: flex;' },
     generate_button,
-    // el('input', { type: 'button', value: Constants.FIND_MODEL_BUTTON_LABEL, class: 'generate' }) as HTMLButtonElement,
-    // options_button,
     el('div', { style: 'display: flex; flex-direction: column; margin-left: 0.4em;' },
       el('label', {},
         'Regular:',
@@ -1351,60 +854,53 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   constraint_block.on_ready(() => {
     set_all_constraints()
   })
-  regular_toggle.addEventListener('change', () => {
-    is_regular.set(regular_toggle.checked)
-  })
-
-  // const load_z3 = async (): Promise<Context> => {
-  //   const { Context } = await init_z3()
-  //   return Context('main')
-  // }
-
-  // load_z3()
-  const init_z3_after_first_time_boo = async () => {
-    const state = z3_state2.get()
-    if (state.tag !== 'ready') {
-      throw new Error('Function should only be called after z3 has been properly loaded at least once.')
+  // The Regular box and the Timeout box are the settings: `is_regular` and
+  // `timeout_ms` must always equal what they show. A browser that reloads the
+  // page from history (Back, a restored or discarded tab) can put old values
+  // back into form controls without firing 'change', so the controls are read
+  // again when the page is shown and at every Find Model click. They also
+  // carry autocomplete="off", which asks the browser not to restore them.
+  const sync_controls = (): void => {
+    if (is_regular.get() !== regular_toggle.checked) {
+      is_regular.set(regular_toggle.checked)
     }
+    sync_timeout()
+  }
+  regular_toggle.addEventListener('change', sync_controls)
+  window.addEventListener('pageshow', sync_controls)
 
+  // A retry creates a new wrapper, so controls must look up the current
+  // solver instead of closing over the one from the first successful load.
+  const load_engine = async () => {
+    z3_state2.set({ tag: 'loading' })
     try {
-      z3_state2.set({ tag: 'loading' })
-      const z3_interface = await init_z3()
-      await sleep(1000)
-      z3_state2.set({ tag: 'ready', solver: state.solver })
-      return z3_interface
-    } catch (e: any) {
-      z3_state2.set({ tag: 'error', message: e.message })
+      if (!window.crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') {
+        throw new Error('Z3 needs cross-origin isolation. Open the app directly over HTTPS.')
+      }
+      return await init_z3()
+    } catch (error) {
+      z3_state2.set({ tag: 'error', message: error instanceof Error ? error.message : String(error) })
       return undefined
     }
   }
-  // init_z3_and_everything_else()
-  //   .catch((e) => { throw e })
+  const start_engine = async (): Promise<void> => {
+    const engine = await load_engine()
+    if (engine === undefined) return
+    const solver = new WrappedSolver(engine, async () => {
+      const fresh = await load_engine()
+      if (fresh !== undefined) z3_state2.set({ tag: 'ready', solver })
+      return fresh
+    })
+    z3_state2.set({ tag: 'ready', solver })
+  }
+  void start_engine()
 
-  init_z3()
-    .then((z3_interface) => {
-      // z3_state.set({ tag: 'ready', ctx })
-      z3_state2.set({ tag: 'ready', solver: new WrappedSolver(z3_interface, init_z3_after_first_time_boo) })
-    })
-    .catch((error) => {
-      // z3_state.set({ tag: 'error', message: error.message })
-      z3_state2.set({ tag: 'error', message: error.message })
-    })
-  
-  // gross
-  let already_initialized = false
-  
-  // z3_state.watch((state) => {
   z3_state2.watch((state) => {
     z3_status_container.innerHTML = ''
+    z3_status_container.style.color = ''
     if (state.tag === 'loading') {
       z3_status_container.append('Loading Z3...')
     } else if (state.tag === 'ready') {
-      // z3_is_ready(state.ctx)
-      if (!already_initialized) {
-        already_initialized = true
-        z3_is_ready_2(state.solver)
-      }
       // Z3 also becomes ready again after a cancel reloads it. Only the
       // initial 'waiting' display needs refreshing; a finished result (such
       // as "Solve was cancelled") must stay as it is.
@@ -1412,167 +908,123 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
         invalidate()
       }
     } else if (state.tag === 'error') {
-      z3_status_container.append(state.message)
+      const advice = /out of memory|could not allocate memory/i.test(state.message)
+        ? 'Try closing and re-opening the tab or window.'
+        : 'Check your connection and try again, or reload the page.'
+      const reload_button = el('input', { type: 'button', value: 'Reload page', style: 'margin-left: 0.4em;' }) as HTMLButtonElement
+      reload_button.onclick = () => { window.location.reload() }
+      const retry = el('button', { type: 'button' }, 'Retry loading Z3')
+      retry.onclick = () => { void start_engine() }
+      z3_status_container.append(`The Z3 solver could not be loaded (${state.message}). ${advice}`, retry, reload_button)
       z3_status_container.style.color = 'red'
-      if (state.message === 'Out of memory') {
-        z3_status_container.append('.  Try closing and re-opening the tab or window.')
-      }
     } else {
       fallthrough('model_finder_display.z3_state2.watch', state)
     }
     update_generate_button()
   }).call()
 
-  // const z3_is_ready = (ctx: Context) => {
-  //   generate_button.addEventListener('click', async () => {
-  //     const constraints = assert_exists(constraint_block.get_output(), 'Generate button clicked but not all constraints ready!')
-  //     await start_search(ctx, constraints, is_regular.get())
-  //   })
-  // }
+  // Who ended the running search, when it was not the solver: the user
+  // (Cancel) or the page's time-limit backstop. Reset when a search starts.
+  let stopped_by: 'user' | 'time-limit' | undefined = undefined
 
   const cancel = (abort_controller: AbortController) => {
+    stopped_by = 'user'
     state_display.innerHTML = ''
     state_display.append(Constants.CANCELLING)
     abort_controller.abort()
-    // This is a hack to just abandon an old solve/ctx if it takes too long to cancel, which is likely if a solve has been running for a while.
-    // setTimeout(() => {
-    //   // This currently has a bug where if you cancel then start again within the timeout, the new solve will be cancelled, which is lame.
-    //   // Damn this could lead to a bug: what if the cancel succeeds at some point in the future?
-    //   //                                What if this happens during another solve?
-    //   //                                Then that other solve will appear to have been interrupted, which is BAD.
-    //   //                                The only solution I can think of is ignoring cancelled states, but that's dumb.
-    //   const state = state2.get()
-    //   if (state.tag === 'looking') {
-    //     // If it's still looking, just cancel it for realsies.
-    //     state2.set({
-    //       tag: 'finished',
-    //       truth_table: state.truth_table,
-    //       solver_output: {
-    //         constraints: {
-    //           original: [],
-    //           translated: [],
-    //           extra: [],
-    //           eliminated: [],
-    //         },
-    //         // We really just want the cancelled part set correctly.
-    //         solver_output: { status: 'cancelled' }
-    //       }
-    //     })
-    //   }
-    // }, Constants.CANCEL_OVERRIDE_TIMEOUT_MS)
   }
 
-  const z3_is_ready_2 = (solver: WrappedSolver) => {
-    generate_button.addEventListener('click', () => {
-      assert(state2.get().tag !== 'looking', 'Trying to generate another model while looking for stuff!')
-      const constraints = assert_exists(constraint_block.get_output(), 'Generate button clicked but not all constraints ready!')
-      void start_search_solver(solver, constraints, is_regular.get())
-    })
-    cancel_button.onclick = () => {
-      const state = state2.get()
-      if (state.tag !== 'looking') {
-        cancel_button.disabled = true
-        return
-      }
-      cancel(state.abort_controller)
+  // Last resort for a search that is still running well past its time limit.
+  // Nobody cancelled, so the result is reported as the time limit.
+  const stop_at_backstop = (abort_controller: AbortController) => {
+    const state = state2.get()
+    if (state.tag !== 'looking' || state.abort_controller !== abort_controller || abort_controller.signal.aborted) {
+      return
     }
+    stopped_by = 'time-limit'
+    abort_controller.abort()
   }
 
-  // const start_search = async (ctx: Context, constraints: Constraint[], is_regular: boolean): Promise<void> => {
-  //   const truth_table = new TruthTable(variables_in_constraints(constraints))
-  //   state.set({ tag: 'looking', truth_table })
-  //   model_container.innerHTML = ''
-  //   try {
-  //     const tt_display = truth_table_display(truth_table)
-  //     model_container.appendChild(tt_display)
-  //     // const { status, all_constraints, state_values, model } = await pr_sat_with_truth_table(ctx, truth_table, constraints, is_regular)
-  //     const result = await pr_sat_with_options(ctx, truth_table, constraints, { regular: is_regular, timeout_ms: timeout_ms.get() })
-  //     const { status, all_constraints, model } = result
-  //     if (status === 'sat') {
-  //       state.set({ tag: 'sat', model: result.z3_model, truth_table, assignments: model })
-  //     } else if (status === 'unsat') {
-  //       state.set({ tag: 'unsat', truth_table })
-  //     } else if (status === 'unknown') {
-  //       state.set({ tag: 'unknown' })
-  //     } else {
-  //       const check: Equiv<typeof status, never> = true
-  //       void check
-  //     }
-
-  //     constraints_view.innerHTML = ''
-  //     for (const constraint of all_constraints) {
-  //       const e = constraint_to_html(constraint, true)
-  //       constraints_view.appendChild(el('div', { style: 'margin-top: 0.4em;' }, e))
-  //     }
-  //   }
-  //   catch (e: any) {
-  //     state.set({ tag: 'unknown' })
-  //     status_container.appendChild(el('div', { style: 'color: red;' },
-  //       tel(TestId.exception_id, 'div', {}, 'Exception!'),
-  //       e.message))
-  //     console.error(e.stack)
-  //   }
-  // }
-
-  // hack to get timeouts working BOO.
-  (async () => {
-    const old_constraints_text = localStorage.getItem('constraints')
-    if (old_constraints_text !== null) {
-      const lines = old_constraints_text.split('\n')
-      await constraint_block.set_fields(lines)
-      localStorage.removeItem('constraints')
+  generate_button.addEventListener('click', () => {
+    const engine = z3_state2.get()
+    if (engine.tag !== 'ready') return
+    assert(state2.get().tag !== 'looking', 'Trying to generate another model while looking for stuff!')
+    return_focus_to_find_model = document.activeElement === generate_button
+    sync_controls()
+    const constraints = assert_exists(constraint_block.get_output(), 'Generate button clicked but not all constraints ready!')
+    void start_search_solver(engine.solver, constraints, is_regular.get())
+  })
+  cancel_button.onclick = () => {
+    const state = state2.get()
+    if (state.tag !== 'looking') {
+      cancel_button.disabled = true
+      return
     }
-  })().catch(() => {})
-
-  const cancel_fallback = async (): Promise<undefined> => {
-    // No longer reload the page - just let Z3 reinitialize
-    // The translated constraints and truth table will remain visible
+    cancel(state.abort_controller)
   }
 
   const start_search_solver = async (solver: WrappedSolver, constraints: Constraint[], is_regular: boolean): Promise<void> => {
     try {
       const truth_table = new TruthTable(variables_in_constraints(constraints))
-      // state.set({ tag: 'looking', truth_table })
       const abort_controller = new AbortController()
       const used_timeout_ms = timeout_ms.get()
       const started_at = performance.now()
+      stopped_by = undefined
+      // The rows as they are when the search starts. invalidate() ignores
+      // changes while a search runs, so they are compared again at the end.
+      const solved_fields = constraint_block.get_fields().join('\n')
       state2.set({ tag: 'looking', truth_table, abort_controller })
       model_container.innerHTML = ''
       if (has_probability_table(truth_table)) {
         model_container.appendChild(truth_table_display(truth_table))
       }
-      // const { status, all_constraints, state_values, model } = await pr_sat_with_truth_table(ctx, truth_table, constraints, is_regular)
-      // const result = await pr_sat_with_options(ctx, truth_table, constraints, { regular: is_regular, timeout_ms: timeout_ms.get() })
       const result = await pr_sat_wrapped(solver, truth_table, constraints, {
         regular: is_regular,
         timeout_ms: used_timeout_ms,
         abort_signal: abort_controller.signal,
-        cancel_fallback,
         onTranslated: (translated) => {
           constraints_view.innerHTML = ''
-          for (const constraint of translated) {
-            const e = constraint_to_html(constraint, true)
-            constraints_view.appendChild(el('div', { style: 'margin-top: 0.4em;' }, e))
+          const list = el('div', {})
+          const show_all = () => {
+            list.innerHTML = ''
+            for (const constraint of translated) {
+              const e = constraint_to_html(constraint, true)
+              list.appendChild(el('div', { style: 'margin-top: 0.4em;' }, e))
+            }
           }
+          const n_states = Array.from(truth_table.state_indices()).length
+          if (n_states <= TRANSLATED_SHOWN_MAX_STATES) {
+            show_all()
+          } else {
+            const show_button = el('input', { type: 'button', value: 'Show translated constraints (may be slow)', style: 'margin-left: 0.4em;' }) as HTMLButtonElement
+            show_button.onclick = show_all
+            list.appendChild(el('div', { style: 'margin-top: 0.4em;' },
+              `The translated constraints are not shown for this many states (${n_states}): they are very long. "Save translated constraints" saves all of them.`,
+              show_button))
+          }
+          constraints_view.appendChild(list)
         }
       })
-      // 'unknown' at (or within a moment of) the limit means Z3's own timeout fired.
-      const timed_out = result.solver_output.status === 'unknown' && performance.now() - started_at >= used_timeout_ms - 250
+      // The time limit ended the search when the solver says so ('unknown'
+      // with reason 'timeout', or 'unknown' at or within a moment of the
+      // limit), or when the page's backstop had to end it. "Cancelled" is
+      // only for a search the user cancelled.
+      const output = result.solver_output
+      const timed_out =
+        (output.status === 'unknown' && (output.reason === 'timeout' || performance.now() - started_at >= used_timeout_ms - 250)) ||
+        (output.status === 'cancelled' && stopped_by === 'time-limit')
       state2.set(timed_out
         ? { tag: 'finished', truth_table, solver_output: result, timed_out_after_seconds: Math.round(used_timeout_ms / 1000) }
+        : output.status === 'cancelled' && stopped_by === 'user'
+        ? { tag: 'finished', truth_table, solver_output: result, cancelled_by_user: true }
         : { tag: 'finished', truth_table, solver_output: result })
-      // const { status, all_constraints, model } = result
-      // if (result.solver_output.status === 'sat') {
-      //   state.set({ tag: 'sat', model: result.z3_model, truth_table, assignments: model })
-      // } else if (status === 'unsat') {
-      //   state.set({ tag: 'unsat', truth_table })
-      // } else if (status === 'unknown') {
-      //   state.set({ tag: 'unknown' })
-      // } else if (status === 'cancelled') {
-      // } else if (status === 'exception') {
-      // } else {
-      //   fallthrough('start_search_solver', status)
-      // }
+      // The rows can be replaced while the search runs (a file load whose
+      // text arrives after the click). The result is then for rows that are
+      // no longer shown, so it must not be presented as current. The same
+      // goes for a Regular box that no longer shows what was solved.
+      if (constraint_block.get_fields().join('\n') !== solved_fields || regular_toggle.checked !== is_regular) {
+        invalidate()
+      }
 
       // Add save buttons at the top (constraints already displayed by onTranslated callback)
       // These buttons always appear regardless of solver result
@@ -1591,11 +1043,26 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       // Only add the table image button if we have a SAT result (model/table exists)
       if (result.solver_output.status === 'sat' && has_probability_table(truth_table)) {
         const save_table_image_button = el('input', { type: 'button', value: 'Save table as image' }) as HTMLButtonElement
+        const save_table_image_message = el('span', { class: 'error', role: 'status', style: 'margin-left: 0.4em;' })
         save_table_image_button.onclick = async () => {
+          save_table_image_message.textContent = ''
+          // The image library draws on one canvas of at most
+          // TABLE_IMAGE_MAX_SIDE_PX pixels a side and shrinks a larger picture
+          // to fit. Past one image pixel per page pixel the text is no longer
+          // readable, and rendering such a table freezes the page for tens of
+          // seconds (or fails), so it is refused before any work is done.
+          const padding_px = 20
+          const longest_side_px = Math.max(model_container.offsetWidth, model_container.offsetHeight + padding_px)
+          if (longest_side_px > TABLE_IMAGE_MAX_SIDE_PX) {
+            const n_rows = Array.from(truth_table.state_indices()).length
+            save_table_image_message.textContent = `This table is too large to save as a readable image (${n_rows} rows). Tables of up to about ${TABLE_IMAGE_ROWS_THAT_FIT} rows can be saved.`
+            return
+          }
           const originalPadding = model_container.style.paddingBottom
+          save_table_image_button.disabled = true
           try {
             // Add temporary padding to prevent cutoff
-            model_container.style.paddingBottom = '20px'
+            model_container.style.paddingBottom = `${padding_px}px`
 
             const dataUrl = await htmlToImage.toPng(model_container, {
               backgroundColor: '#ffffff',
@@ -1609,35 +1076,26 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
             a.click()
             document.body.removeChild(a)
           } catch (e: any) {
+            // The library can reject with an Event, which has no message.
             console.error('Failed to save table as image:', e)
-            alert('Failed to save table: ' + e.message)
+            save_table_image_message.textContent = `The table could not be saved as an image (${typeof e?.message === 'string' ? e.message : 'the image could not be drawn'}).`
           } finally {
             model_container.style.paddingBottom = originalPadding
+            save_table_image_button.disabled = false
           }
         }
         save_table_image_button.style.marginTop = '0.4em'
-        result_save_button_bar.appendChild(el('div', {}, save_table_image_button))
+        result_save_button_bar.appendChild(el('div', {}, save_table_image_button, save_table_image_message))
       }
 
       constraints_view.insertBefore(result_save_button_bar, constraints_view.firstChild)
     }
     catch (e: any) {
       state_display.innerHTML = ''
-      state2.set({ tag: 'exception', message: e.message })
-      console.error(e.stack)
+      state2.set({ tag: 'exception', message: typeof e?.message === 'string' ? e.message : String(e) })
+      console.error(e?.stack ?? e)
     }
   }
-
-  // const invalidate = (): void => {
-  //   const last_state = state.get()
-  //   if (last_state.tag === 'invalidated') {
-  //     // do nothing!
-  //   } else if (last_state.tag === 'sat') {
-  //     state.set({ tag: 'invalidated', last: last_state })
-  //   } else {
-  //     state.set({ tag: 'waiting' })
-  //   }
-  // }
 
   const invalidate = (): void => {
     const last_state = state2.get()
@@ -1650,14 +1108,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
     } else {
       state2.set({ tag: 'waiting' })
     }
-
-    // if (last_state.tag === 'invalidated') {
-    //   // do nothing!
-    // } else if (last_state.tag === 'sat') {
-    //   state.set({ tag: 'invalidated', last: last_state })
-    // } else {
-    //   state.set({ tag: 'waiting' })
-    // }
   }
 
   const model_part = el('div', {},
@@ -1675,6 +1125,7 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
 
   const timeout_seconds = new Editable(0)
   const { element: timeout_countdown_element, start: start_countdown, cancel: cancel_countdown } = timeout_element(timeout_seconds)
+  let backstop_timer: ReturnType<typeof setTimeout> | undefined = undefined
 
   state2.watch((state, last_state) => {
     // Logic
@@ -1682,7 +1133,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       if (state.solver_output.solver_output.status === 'sat') {
         if (has_probability_table(state.truth_table) || has_variables(state.solver_output.solver_output.variable_assignments)) {
           model_assignments2.set({ truth_table: state.truth_table, values: state.solver_output.solver_output.state_assignments })
-          // evaluators.multi_input.refresh()
           void evaluators.refresh().catch((error) => console.error('Unable to refresh model evaluators', error))
         } else {
           model_assignments2.set(undefined)
@@ -1694,17 +1144,18 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
     } else if (state.tag === 'exception') {
       model_assignments2.set(undefined)
     } else if (last_state?.tag !== 'looking' && state.tag === 'looking') {
-      start_countdown(timeout_ms.get() / 1000, () => { cancel(state.abort_controller) })
+      start_countdown(timeout_ms.get() / 1000)
+      const abort_controller = state.abort_controller
+      clearTimeout(backstop_timer)
+      backstop_timer = setTimeout(() => { stop_at_backstop(abort_controller) }, timeout_ms.get() + TIME_LIMIT_BACKSTOP_MS)
       void evaluators.refresh().catch((error) => console.error('Unable to refresh model evaluators', error))
     }
     if (last_state?.tag === 'looking' && state.tag !== 'looking') {
       cancel_countdown()
+      clearTimeout(backstop_timer)
     }
     
     // Display
-    // if (last_state?.tag === 'looking' && state.tag !== 'looking') {
-    //   cancel(last_state.abort_controller)
-    // }
 
     model_part.classList.remove('invalidated')
     cancel_button.disabled = true
@@ -1757,10 +1208,19 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
         }
       } else if (state.solver_output.solver_output.status === 'cancelled') {
         state_display.innerHTML = ''
-        state_display.append(Constants.CANCELLED)
+        if (state.cancelled_by_user) {
+          state_display.append(Constants.CANCELLED)
+        } else if (state.timed_out_after_seconds !== undefined) {
+          // The page's backstop ended a search that ran past its limit.
+          state_display.append(Constants.unknown_after_timeout(state.timed_out_after_seconds))
+        } else {
+          // Ended without an answer, and nobody pressed Cancel.
+          state_display.append(Constants.UNKNOWN)
+        }
       } else if (state.solver_output.solver_output.status === 'exception') {
         state_display.innerHTML = ''
-        state_display.appendChild(el('span', {}, `Exception! ${state.solver_output.solver_output.message}`))
+        const message = state.solver_output.solver_output.message
+        state_display.appendChild(el('span', {}, solver_failure_text(message) ?? `Exception! ${message}`))
       } else {
         fallthrough('model_finder_display.state2.watch', state.solver_output.solver_output)
       }
@@ -1770,9 +1230,12 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       model_part.classList.add('invalidated')
     } else if (state.tag === 'exception') {
       state_display.innerHTML = ''
-      state_display.appendChild(el('span', { style: 'color: red;' },
-        tel(TestId.exception_id, 'span', {}, 'Exception! '),
-        state.message))
+      const failure_text = solver_failure_text(state.message)
+      state_display.appendChild(failure_text !== undefined
+        ? el('span', { style: 'color: red;' }, failure_text)
+        : el('span', { style: 'color: red;' },
+          tel(TestId.exception_id, 'span', {}, 'Exception! '),
+          state.message))
       // A failed solve has no model. Remove whatever an earlier solve left on
       // screen so it cannot be mistaken for the current result.
       model_container.innerHTML = ''
@@ -1784,91 +1247,26 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       fallthrough('model_finder_display.state.watch', state)
     }
     update_generate_button()
+
+    if (last_state?.tag === 'looking' && state.tag !== 'looking') {
+      // Give the focus back to Find Model if the search took it away and the
+      // user has not put it anywhere else since.
+      if (return_focus_to_find_model && !generate_button.disabled && (document.activeElement === null || document.activeElement === document.body)) {
+        generate_button.focus({ preventScroll: true })
+      }
+      return_focus_to_find_model = false
+    }
   })
 
   return { element, state: state2, start_search_solver, invalidate }
 }
-
-// type Z3ContextState =
-//   | { tag: 'loading' }
-//   | { tag: 'ready', ctx: Context }
-//   | { tag: 'error', message: string }
 
 type Z3SolverState =
   | { tag: 'loading' }
   | { tag: 'ready', solver: WrappedSolver }
   | { tag: 'error', message: string }
 
-// const generic_multi_input = <ParseOutput extends {}>(
-//   test_ids: TestId.GenericMultiInputTestIds,  // different from gen!
-//   test_id_gen: TestIdGenerator,
-//   single_input_placeholder: string,
-//   batch_input_placeholder: string,
-//   input_instructions: string,
-//   parser: (text: string) => Res<ParseOutput, string>,
-//   display: (output: ParseOutput) => Element,
-//   default_mode: 'Multi' | 'Batch' = Constants.DEFAULT_MULTI_INPUT_MODE
-// ): MultiInput<ParseOutput> => {
-//   const all_constraints = new Editable<ParseOutput[] | undefined>(undefined)
-//   const display_picker = simple_options_display(test_ids.id, ['Multi', 'Batch'], default_mode)
-//   const input_container = el('div', {})
-//   display_picker.element.style.marginBottom = '0.4em'
-//   const block_logic = new InputBlockLogic(parser, (logic) => single_input(test_id_gen, single_input_placeholder, input_instructions, parser, display, single_input_callbacks_after))
-//   const input_elements_map = {
-//     'Multi': multi_input(test_ids.multi, test_id_gen, single_input_placeholder, input_instructions, parser, display, block_logic),
-//     'Batch': batch_input(test_ids.batch, batch_input_placeholder, input_instructions, parser, display, block_logic),
-//   } as const
-//   let current_mi = input_elements_map[default_mode]
-
-//   display_picker.options.watch((display_code, last_display_code) => {
-//     current_mi = input_elements_map[display_code]
-//     input_container.innerHTML = ''
-//     input_container.appendChild(current_mi.element)
-
-//     if (last_display_code !== undefined) {
-//       const last_mi = assert_exists(input_elements_map[last_display_code])
-//       if (last_mi) {
-//         current_mi.set_fields(last_mi.get_fields())
-//       }
-//     }
-//   }).call()
-
-//   for (const current_input of Object.values(input_elements_map)) {
-//     current_input.all_constraints.watch((constraints) => {
-//       all_constraints.set(constraints)
-//     }).call()
-//   }
-
-//   const get_fields = (): string[] => {
-//     return current_mi.get_fields()
-//   }
-
-//   const set_fields = (fields: string[]) => {
-//     current_mi.set_fields(fields)
-//   }
-
-//   const refresh = () => {
-//     for (const input of Object.values(input_elements_map)) {
-//       input.refresh()
-//     }
-//   }
-
-//   const element = el('div', {},
-//     display_picker.element,
-//     input_container,
-//   )
-//   return { element, all_constraints, get_fields, set_fields, refresh }
-// }
-
 const main = (): HTMLElement => {
-  // const generate_button = tel(TestId.find_model, 'input', { type: 'button', value: Constants.FIND_MODEL_BUTTON_LABEL, class: 'generate' }) as HTMLButtonElement
-  // const options_button = el('input', { type: 'button', value: '⚙', class: 'options' }) as HTMLButtonElement
-  // const z3_state = new Editable<Z3ContextState>({ tag: 'loading' })
-  // const z3_status_container = tel(TestId.z3_status, 'div', { style: 'margin-left: 0.4em;' })
-  // const generate_line = el('div', { style: 'display: flex; margin-top: 0.4em;' }, generate_button, options_button, z3_status_container)
-  // const is_regular = new Editable(false)
-  // const regular_toggle = tel(TestId.regular_toggle, 'input', { type: 'checkbox' }, 'Regular') as HTMLInputElement
-  // const mi = generic_multi_input(TestId.generic_multi_input('constraints'), TestId.single_input.constraint, Constants.CONSTRAINT_INPUT_PLACEHOLDER, Constants.BATCH_CONSTRAINT_INPUT_PLACEHOLDER, Constants.CONSTRAINT_INPUT_INSTRUCTIONS, parse_constraint, constraint_to_html)
   const test_ids = TestId.generic_multi_input('constraints')
   const constraint_block = new InputBlockLogic<Constraint, SplitInput>(
     parse_constraint,
@@ -1885,69 +1283,12 @@ const main = (): HTMLElement => {
     }
   })
 
-  // const set_all_constraints = (all_constraints: Constraint[] | undefined) => {
-  //   model_finder.invalidate()
-  //   if (all_constraints === undefined) {
-  //     generate_button.disabled = true
-  //   } else {
-  //     generate_button.disabled = false
-  //   }
-  // }
-
-  // is_regular.watch(() => {
-  //   model_finder.invalidate()
-  // })
-
-  // constraint_block.on_ready((all_constraints) => {
-  //   set_all_constraints(all_constraints)
-  // })
-  // regular_toggle.addEventListener('change', () => {
-  //   is_regular.set(regular_toggle.checked)
-  // })
-
-  // const load_z3 = async (): Promise<Context> => {
-  //   const { Context } = await init_z3()
-  //   return Context('main')
-  // }
-
-  // load_z3()
-  //   .then((ctx) => {
-  //     z3_state.set({ tag: 'ready', ctx })
-  //   })
-  //   .catch((error) => {
-  //     z3_state.set({ tag: 'error', message: error.message })
-  //   })
-  
-  // z3_state.watch((state) => {
-  //   z3_status_container.innerHTML = ''
-  //   if (state.tag === 'loading') {
-  //     z3_status_container.append('Loading Z3...')
-  //     generate_button.disabled = true
-  //   } else if (state.tag === 'ready') {
-  //     z3_is_ready(state.ctx)
-  //     set_all_constraints(constraint_block.get_output())
-  //   } else if (state.tag === 'error') {
-  //     z3_status_container.append(state.message)
-  //     z3_status_container.style.color = 'red'
-  //     if (state.message === 'Out of memory') {
-  //       z3_status_container.append('.  Try closing and re-opening the tab or window.')
-  //     }
-  //     generate_button.disabled = true
-  //   } else {
-  //     throw new Error('')
-  //   }
-  // }).call()
-
-  // const z3_is_ready = (ctx: Context) => {
-  //   generate_button.addEventListener('click', async () => {
-  //     const constraints = assert_exists(constraint_block.get_output(), 'Generate button clicked but not all constraints ready!')
-  //     await model_finder.start_search(ctx, constraints, is_regular.get())
-  //   })
-  // }
-
   const global_error_display = el('div', { class: 'global-error' })
   global_error_display.style.display = 'none'
-  const show_error = (message: string) => {
+  // True while the banner shows an error thrown by the Z3 engine's own script.
+  let banner_shows_engine_error = false
+  const show_error = (message: string, from_engine: boolean = false) => {
+    banner_shows_engine_error = from_engine
     global_error_display.innerHTML = ''
     global_error_display.appendChild(el('div', { class: 'error' }, 'Unexpected Exception!'))
     global_error_display.appendChild(el('div', { class: 'error' }, 'Email a bug report to ', el('a', { href: 'mailto:adjorlolo.k@northeastern.edu' }, 'Koissi Adjorlolo'), ' with a description of what you were doing when this error message popped up along with a screenshot of this page.'))
@@ -1993,17 +1334,28 @@ const main = (): HTMLElement => {
     if (source) {
       message += ` (at ${source}:${lineno}:${colno})`
     }
-    show_error(message)
+    // When Z3 dies in one of its threads, its script also throws on this page,
+    // which lands here. If the solver has reported that failure in the status
+    // line (with what to do), this banner would only contradict it.
+    const from_engine = typeof source === 'string' && source.includes('z3-built')
+    if (from_engine && is_solver_failure(model_finder.state.get())) {
+      return
+    }
+    show_error(message, from_engine)
   }
 
-  // const throw_button = el('input', { type: 'button', value: 'Throw' })
-  // throw_button.onclick = () => {
-  //   throw new Error('intentionally thrown!')
-  // }
+  // The same, when the engine's error reached the banner before the solver's
+  // report reached the status line (the usual order).
+  model_finder.state.watch((state) => {
+    if (banner_shows_engine_error && is_solver_failure(state)) {
+      banner_shows_engine_error = false
+      global_error_display.style.display = 'none'
+    }
+  })
 
   return el('div', {},
     el('div', { class: 'header' },
-      el('div', { style: 'font-weight: bold; font-size: 1.5em;' }, 'PrSAT 3.1'),
+      el('h1', { style: 'font-weight: bold; font-size: 1.5em; margin: 0;' }, 'PrSAT 3.1'),
       el('br', {}),
       el('div', {},
         'For more information regarding syntax, usage, etc., see the ',
@@ -2011,14 +1363,8 @@ const main = (): HTMLElement => {
         '.',
       ),
     ),
-    // throw_button,
     global_error_display,
     mi.element,
-    // el('div', { class: 'model-input' },
-    //   mi.element,
-    //   generate_line,
-    //   regular_toggle,
-    // ),
     model_finder.element,
   )
 }

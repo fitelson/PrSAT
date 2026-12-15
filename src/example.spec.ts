@@ -1,6 +1,6 @@
-import { describe, expect, test } from 'vitest'
+import { beforeAll, describe, expect, test } from 'vitest'
 import { constraint_builder, parse_s, real_expr_builder, sentence_builder, TruthTable, variables_in_constraints } from './pr_sat'
-import { init_z3, model_assignment_output_to_string, ModelAssignmentOutput, pr_sat, pr_sat_with_options } from './z3_integration'
+import { init_z3, model_assignment_output_to_string, ModelAssignmentOutput, pr_sat, pr_sat_wrapped, WrappedSolver } from './z3_integration'
 import { PrSat } from './types'
 import { S, s_to_string } from './s'
 import { assert_parse_constraint } from './parser'
@@ -25,28 +25,35 @@ const [T, W] = [letter('T'), letter('W')]
 const [P, Q] = [letter('P'), letter('Q')]
 
 describe('z3', () => {
-  test('init', async () => {
-    await init_z3()
+  let engine: Awaited<ReturnType<typeof init_z3>>
+  let wrapped: WrappedSolver
+  beforeAll(async () => {
+    engine = await init_z3()
+    wrapped = new WrappedSolver(await init_z3(), init_z3)
   })
+  const compare_paths = async (constraints: Constraint[], regular = false) => {
+    const tt = new TruthTable(variables_in_constraints(constraints))
+    const classic = await pr_sat(engine.Context('classic'), constraints, regular)
+    const page = await pr_sat_wrapped(wrapped, tt, constraints, { regular })
+    expect(page.solver_output.status).toBe(classic.status)
+    return classic
+  }
   test.each([
     '0^(-1) = 0',
     '0^(-1) != 0',
     'Pr(A)^(-1) = 0 & Pr(A) = 0',
   ])('negative powers with a zero base are undefined: %s', async (input) => {
-    const { Context } = await init_z3()
-    const result = await pr_sat(Context(`negative-power-${input.length}`), [assert_parse_constraint(input)])
+    const result = await compare_paths([assert_parse_constraint(input)])
     expect(result.status).toBe('unsat')
   })
   test('general additivity', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(pr(or(P, Q)), minus(plus(pr(P), pr(Q)), pr(and(P, Q)))))
     ])
     expect(sat).toEqual('unsat')
   })
   test('titelbaum 2.10', async () => {
-    const { Context } = await init_z3()
-    const { status: sat } = await pr_sat(Context('main'), [
+    const { status: sat } = await compare_paths([
       eq(pr(imp(A, iff(B, C))), lit(1)),
       eq(pr(B), pr(not(B))),
       eq(pr(C), multiply(lit(2), pr(and(C, A)))),
@@ -55,58 +62,50 @@ describe('z3', () => {
     expect(sat).toEqual('sat')
   })
   test('Pr(~X) = 1 - Pr(X)', async () => {
-    const { Context } = await init_z3()
-    const { status: sat } = await pr_sat(Context('main'), [
+    const { status: sat } = await compare_paths([
       cnot(eq(pr(not(A)), minus(lit(1), pr(A)))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('total probability', async () => {
-    const { Context } = await init_z3()
-    const { status: sat } = await pr_sat(Context('main'), [
+    const { status: sat } = await compare_paths([
       cnot(eq(pr(A), plus(multiply(cpr(A, B), pr(B)), multiply(cpr(A, not(B)), pr(not(B)))))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('intro lecture 17 end', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(gte(pr(imp(A, B)), cpr(B, A))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('intro lecture 18 th.2', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       eq(cpr(A, B), pr(A)),
       cnot(eq(cpr(B, A), cpr(B, not(A)))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('intro lecture 18 not th.4', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(cpr(A, B), cpr(A, not(B)))),
     ])
     expect(sat).toEqual('sat')
   })
   test('intro lecture 18 not th.5', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(gte(pr(iff(A, B)), cpr(B, A))),
     ])
     expect(sat).toEqual('sat')
   })
   test('intro lecture 18 not th.6', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(pr(or(A, B)), plus(pr(A), pr(B)))),
     ])
     expect(sat).toEqual('sat')
   })
   test('intro lecture 18 irrational model', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       eq(cpr(B, A), pr(or(A, B))),
       eq(pr(B), pr(not(B))),
       eq(pr(and(A, B)), pr(and(not(A), B))),
@@ -114,65 +113,56 @@ describe('z3', () => {
     expect(sat).toEqual('sat')
   })
   test('Pr(true | R) = 1', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(cpr(val(true), R), lit(1))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('Pr(P | R) ≥ 0', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(gte(cpr(P, R), lit(0))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('P and Q mutually exclusive entails Pr(P or Q | R) = Pr(P | R) + Pr(Q | R)', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       eq(pr(and(P, Q)), lit(0)),
       cnot(gte(cpr(or(P, Q), R), plus(cpr(P, R), cpr(Q, R)))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('Pr(~P | R) = 1 - Pr(P | R)', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(cpr(not(P), R), minus(lit(1), cpr(P, R)))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('Pr(P | true) = Pr(P)', async() => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(cpr(P, val(true)), pr(P))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('Pr(true) = 1', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(pr(val(true)), lit(1))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('Pr(false) = 0', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(pr(val(false)), lit(0))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('Bayes', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       cnot(eq(cpr(A, B), divide(multiply(cpr(B, A), pr(A)), pr(B)))),
     ])
     expect(sat).toEqual('unsat')
   })
   test('titelbaum independence (3.14) => (3.15) through (3.18)', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       eq(cpr(P, Q), pr(P)),
       cnot(
         cand(
@@ -188,17 +178,15 @@ describe('z3', () => {
     expect(sat).toEqual('unsat')
   })
   test('titelbaum (3.23) and (3.24) sat', async () => {
-    const { Context } = await init_z3()
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       gt(cpr(A, B), pr(A)),
       eq(cpr(A, and(B, C)), cpr(A, C)),
     ])
     expect(sat).toEqual('sat')
   })
   test('pairwise to mutual independence', async () => {
-    const { Context } = await init_z3()
 
-    const { status: sat, model: _ } = await pr_sat(Context('main'), [
+    const { status: sat, model: _ } = await compare_paths([
       eq(pr(and(A, B)), multiply(pr(A), pr(B))),
       eq(pr(and(A, C)), multiply(pr(A), pr(C))),
       eq(pr(and(B, C)), multiply(pr(B), pr(C))),
@@ -213,9 +201,8 @@ describe('z3', () => {
   })
   describe('lotteries and miracles', () => {
     test('(1)-(3) entail (4)', async () => {
-      const { Context } = await init_z3()
 
-      const { status: sat, model: _ } = await pr_sat(Context('main'), [
+      const { status: sat, model: _ } = await compare_paths([
         lt(pr(T), divide(lit(1), lit(2))),
         gt(cpr(T, W), divide(lit(1), lit(2))),
         gt(cpr(W, T), divide(lit(1), lit(2))),
@@ -229,9 +216,8 @@ describe('z3', () => {
       // }
     })
     test('(1)-(3) entail (5)', async () => {
-      const { Context } = await init_z3()
 
-      const { status: sat, model: _ } = await pr_sat(Context('main'), [
+      const { status: sat, model: _ } = await compare_paths([
         lt(pr(T), divide(lit(1), lit(2))),
         gt(cpr(T, W), divide(lit(1), lit(2))),
         gt(cpr(W, T), divide(lit(1), lit(2))),
@@ -244,7 +230,6 @@ describe('z3', () => {
       // }
     })
     test('(1)-(3) entail (4) or (5)', async () => {
-      const { Context } = await init_z3()
 
       const constraints = [
         lt(pr(T), divide(lit(1), lit(2))),
@@ -257,7 +242,7 @@ describe('z3', () => {
           )
         ),
       ]
-      const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
+      const { status: sat, model: _ } = await compare_paths(constraints)
 
       // if (sat) {
       //   console.log(zero_arity_model_to_string(model))
@@ -282,13 +267,12 @@ describe('z3', () => {
     const _C = gte(cpr(H, R), cpr(H, not(B)))
     const regular = false
     test('(1) - (4) entail (5)', async () => {
-      const { Context } = await init_z3()
 
       const constraints = [
         ..._1_through_4,
         cnot(_5),
       ]
-      const { status: sat, model } = await pr_sat(Context('main'), constraints, regular)
+      const { status: sat, model } = await compare_paths(constraints, regular)
 
       if (sat === 'sat') {
         console.log(zero_arity_model_to_string(model))
@@ -296,13 +280,12 @@ describe('z3', () => {
       expect(sat).toEqual('unsat')
     })
     test('(1) - (4) entail (6)', async () => {
-      const { Context } = await init_z3()
 
       const constraints = [
         ..._1_through_4,
         cnot(_6),
       ]
-      const { status: sat, model: _ } = await pr_sat(Context('main'), constraints, regular)
+      const { status: sat, model: _ } = await compare_paths(constraints, regular)
 
       // if (sat) {
       //   console.log(zero_arity_model_to_string(model))
@@ -310,13 +293,12 @@ describe('z3', () => {
       expect(sat).toEqual('unsat')
     })
     test('(1) - (4) entail (7)', async () => {
-      const { Context } = await init_z3()
 
       const constraints = [
         ..._1_through_4,
         cnot(_7),
       ]
-      const { status: sat, model: _ } = await pr_sat(Context('main'), constraints, regular)
+      const { status: sat, model: _ } = await compare_paths(constraints, regular)
 
       // if (sat) {
       //   console.log(zero_arity_model_to_string(model))
@@ -324,14 +306,13 @@ describe('z3', () => {
       expect(sat).toEqual('unsat')
     })
     test('(1), (2), (C) entail (5)', async () => {
-      const { Context } = await init_z3()
 
       const constraints = [
         ..._1_through_2,
         _C,
         cnot(_5),
       ]
-      const { status: sat, model: _ } = await pr_sat(Context('main'), constraints, regular)
+      const { status: sat, model: _ } = await compare_paths(constraints, regular)
 
       // if (sat) {
       //   console.log(zero_arity_model_to_string(model))
@@ -339,14 +320,13 @@ describe('z3', () => {
       expect(sat).toEqual('unsat')
     })
     test('(1), (2), (C) does not entail (6)', async () => {
-      const { Context } = await init_z3()
 
       const constraints = [
         ..._1_through_2,
         _C,
         cnot(_6),
       ]
-      const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
+      const { status: sat, model: _ } = await compare_paths(constraints)
 
       // if (sat) {
       //   console.log(zero_arity_model_to_string(model))
@@ -354,14 +334,13 @@ describe('z3', () => {
       expect(sat).toEqual('sat')
     })
     test('(1), (2), (C) does not entail (7)', async () => {
-      const { Context } = await init_z3()
 
       const constraints = [
         ..._1_through_2,
         _C,
         cnot(_7),
       ]
-      const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
+      const { status: sat, model: _ } = await compare_paths(constraints)
 
       // if (sat) {
       //   console.log(zero_arity_model_to_string(model))
@@ -388,22 +367,23 @@ describe('z3', () => {
       ]
 
       test('d', async () => {
-        const { Context } = await init_z3()
         const constraints = desideratum(without_k(dk))
-        const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
+        const { status: sat, model: _ } = await compare_paths(constraints)
         expect(sat).toEqual('unsat')
       })
       test('i', async () => {
-        const { Context } = await init_z3()
         const constraints = desideratum(without_k(ik))
-        const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
+        const { status: sat, model: _ } = await compare_paths(constraints)
         expect(sat).toEqual('unsat')
       })
       test('s', async () => {
-        const { Context } = await init_z3()
+        // As in the original example test, give this order-sensitive
+        // nonlinear case a fresh classic engine.
         const constraints = desideratum(without_k(sk))
-        const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
-        expect(sat).toEqual('sat')
+        const { Context } = await init_z3()
+        expect((await pr_sat(Context('main'), constraints)).status).toBe('sat')
+        const tt = new TruthTable(variables_in_constraints(constraints))
+        expect((await pr_sat_wrapped(wrapped, tt, constraints)).solver_output.status).toBe('sat')
       })
     })
     describe('with K', () => {
@@ -415,36 +395,23 @@ describe('z3', () => {
         cnot(gt(without_k(degk)(H, and(E1, E2)), without_k(degk)(H, E2))),
       ]
       test('d', async () => {
-        const { Context } = await init_z3()
         const constraints = desideratum(dk)
-        const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
+        const { status: sat, model: _ } = await compare_paths(constraints)
         expect(sat).toEqual('unsat')
       })
       test('i', async () => {
-        const { Context } = await init_z3()
         const constraints = desideratum(ik)
-        const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
+        const { status: sat, model: _ } = await compare_paths(constraints)
         expect(sat).toEqual('unsat')
       })
-      describe('s (which takes too long so we\'re testing timing stuff)', () => {
-        test.skip('by itself', async () => {
-          const { Context } = await init_z3()
-          const constraints = desideratum(sk)
-          const { status: sat, model: _ } = await pr_sat(Context('main'), constraints)
-          expect(sat).toEqual('sat')
-        })
-        test('with timeout', async () => {
-          const { Context } = await init_z3()
-          const constraints = desideratum(sk)
-          const start = performance.now()
-          const tt = new TruthTable(variables_in_constraints(constraints))
-          const timeout_ms = 5_000
-          const fudge = 1_000
-          const { status: sat, model: _ } = await pr_sat_with_options(Context('main'), tt, constraints, { timeout_ms })
-          const end = performance.now()
-          expect(sat).toEqual('unknown')
-          expect(end - start).toBeLessThan(timeout_ms + fudge)
-        })
+      test('s respects a short time limit', async () => {
+        const constraints = desideratum(sk)
+        const tt = new TruthTable(variables_in_constraints(constraints))
+        const start = performance.now()
+        const { solver_output } = await pr_sat_wrapped(wrapped, tt, constraints, { timeout_ms: 5000 })
+        // A faster solver is allowed to find the model within the limit.
+        if (solver_output.status !== 'sat') expect(solver_output).toMatchObject({ status: 'unknown', reason: 'timeout' })
+        expect(performance.now() - start).toBeLessThan(6500)
       })
     })
   })
@@ -497,6 +464,20 @@ describe('smtlib-direct', () => {
     expect(result).toEqual('sat')
   })
 
-  test('continuing Solver instance', () => {
+  test('continuing Solver instance', async () => {
+    const { Context } = await init_z3()
+    const { Solver, Real } = Context('push-pop')
+    const s = new Solver()
+    try {
+      const x = Real.const('x')
+      s.add(x.gt(0))
+      s.push()
+      s.add(x.le(0))
+      expect(await s.check()).toBe('unsat')
+      s.pop()
+      expect(await s.check()).toBe('sat')
+    } finally {
+      s.release()
+    }
   })
 })

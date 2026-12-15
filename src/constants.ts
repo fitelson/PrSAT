@@ -33,7 +33,7 @@ To insert a [RealExpr], type in one of:
 - '[RealExpr] - [RealExpr]' for subtraction,
 - '[RealExpr] * [RealExpr]' for multiplication,
 - '[RealExpr] / [RealExpr]' for division,
-- '[RealExpr]^[IntegerLiteral]' for exponentiation (absolute exponent at most 1024; write a negative exponent in parentheses, as in 'x^(-2)', and it requires a nonzero base).
+- '[RealExpr]^[IntegerLiteral]' for exponentiation (absolute exponent at most 1024; write a negative exponent in parentheses, as in 'x^(-2)', and it requires a nonzero base; x^0 is 1 for every defined x, including 0^0).
 
 To insert a [Sentence], type in one of:
 - '⊤' or 'true' for truth (hint: the ⊤ is read as 'top', not 'tee'),
@@ -47,7 +47,13 @@ To insert a [Sentence], type in one of:
 
 Logical precedence (tightest to loosest) is negation, conjunction, disjunction, conditional, then biconditional. Parentheses override precedence.
 
-Undefined terms: 'Pr(X | Y)' is undefined when Pr(Y) = 0, and so is any division by zero. A comparison containing an undefined term is false, and so is the negation of a constraint containing one.
+Symbols: the only Unicode symbols accepted are the ones listed above (∨, →, ↔, ≠, ≤, ≥, ⊤, ⊥). Type '&' rather than ∧, '~' rather than ¬, and the keyboard '-', '*' and '/' rather than −, × and ÷.
+
+Comparisons do not chain: 'Pr(A) > Pr(B) > Pr(C)' is a syntax error. Because '>' between constraints is the conditional, 'x > y > z > w' means '(x > y) → (z > w)'. Write a chain as a conjunction, as in 'x > y & y > z'.
+
+Undefined terms: 'Pr(X | Y)' is undefined when Pr(Y) = 0, and so is any division by zero. A comparison containing an undefined term is false, and so is the negation of a constraint containing one. The other connectives combine these truth values in the usual way, so a conditional whose antecedent is such a comparison is true, and so is a biconditional of two such comparisons. Rewrites that add or remove '~' (such as 'X → Y' to '~X ∨ Y', contraposition, or dropping '~~') can therefore change the result when a term may be undefined.
+
+Limits: at most 12 distinct sentence letters. Arithmetic may nest at most 256 levels, so one chain of +, -, * or / has at most 256 terms. A power may expand to at most 65536 terms: nested exponents multiply, and a probability in the base counts once for each truth-table row it covers, so with many sentence letters the largest usable exponent is smaller than 1024.
 `.trim()
 export const CONSTRAINT_OR_REAL_EXPR_INPUT_INSTRUCTIONS = `
 You can either insert a Constraint or a Real Expression.

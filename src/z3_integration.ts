@@ -1,6 +1,6 @@
 import { Arith, Bool, Context, Expr, init, Model, Tactic, Z3HighLevel, Z3LowLevel } from "z3-solver"
 import { match_s, S, spv, clause, s_to_string, default_clause } from "./s"
-import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, constraint_to_smtlib, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, translate_constraint_or_real_expr, eliminate_state_variable_index_in_constraint_or_real_expr, guard_div0_conditions_in_constraint, checked_integer_exponent, real_variable_id } from "./pr_sat"
+import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, guard_div0_conditions_in_constraint, checked_integer_exponent, real_variable_id } from "./pr_sat"
 import { ConstraintOrRealExpr, PrSat } from "./types"
 import { build_solver_plan, type AttemptAccept, type ModelLift, type SolverStrategy } from './solver_inputs'
 import { as_array, assert, assert_exists, assert_result, fallthrough, Res, sleep } from "./utils"
@@ -17,6 +17,79 @@ export const init_z3 = async (): Promise<Z3HighLevel & Z3LowLevel> => {
     const version = typeof __Z3_ASSET_VERSION__ === 'string' ? __Z3_ASSET_VERSION__ : undefined
     const z3_interface = await init(version === undefined ? {} : { locateFile: (file: string, directory: string) => `${directory}${file}?v=${version}` })
     return z3_interface
+}
+
+// ---------- interrupting Z3 safely ----------
+// An interrupt that reaches Z3 while nothing is running (or just after a call
+// has finished) is kept, and every later `simplify` then returns its input
+// unchanged, without an error, until the next solver check clears it. So every
+// interrupt in this file goes through `interrupt_z3`, and exact arithmetic
+// goes through `exact_simplify`, which clears a pending interrupt first and
+// refuses a result that an interrupt may have cut short.
+type InterruptState = { pending: boolean }
+const interrupt_states = new WeakMap<object, InterruptState>()
+const interrupt_state = (ctx: object): InterruptState => {
+  let state = interrupt_states.get(ctx)
+  if (state === undefined) {
+    state = { pending: false }
+    interrupt_states.set(ctx, state)
+  }
+  return state
+}
+
+const interrupt_z3 = (ctx: { interrupt(): void }): void => {
+  interrupt_state(ctx).pending = true
+  try {
+    ctx.interrupt()
+  } catch (error) {
+    console.error('Unable to interrupt Z3', error)
+  }
+}
+
+/** Thrown in place of a result that Z3 was interrupted while computing. */
+export class Z3Interrupted extends Error {
+  constructor() {
+    super('Z3 was interrupted')
+  }
+}
+
+// True for Z3Interrupted and for what a synchronous Z3 call (`model.eval`)
+// throws when an interrupt is pending: an error that says "canceled".
+const is_interruption = (ctx: object, error: unknown): boolean =>
+  error instanceof Z3Interrupted
+  || (interrupt_state(ctx).pending && /cancel|interrupt/i.test(String((error as { message?: unknown } | null | undefined)?.message ?? error)))
+
+// Wraps one asynchronous Z3 call, so that whoever runs it can stop waiting.
+type Z3CallGuard = <T>(call: () => Promise<T>) => Promise<T>
+const unguarded: Z3CallGuard = (call) => call()
+
+const clear_pending_interrupt = async <CtxKey extends string>(ctx: Context<CtxKey>, guard: Z3CallGuard = unguarded): Promise<void> => {
+  const state = interrupt_state(ctx)
+  while (state.pending) {
+    state.pending = false
+    // Any solver check, even an empty one, clears the interrupt.
+    const solver = new ctx.Solver('QF_LRA')
+    // If the guard stops waiting, the check may still be running: the solver
+    // is then left to z3-solver's finalizer (or goes with the instance).
+    await guard(() => solver.check())
+    try {
+      solver.release()
+    } catch (error) {
+      console.error('Unable to release the Z3 solver', error)
+    }
+  }
+}
+
+const exact_simplify = async <CtxKey extends string>(ctx: Context<CtxKey>, expr: Expr<CtxKey>, guard: Z3CallGuard = unguarded): Promise<Expr<CtxKey>> => {
+  const state = interrupt_state(ctx)
+  if (state.pending) {
+    await clear_pending_interrupt(ctx, guard)
+  }
+  const result = await guard(() => ctx.simplify(expr))
+  if (state.pending) {
+    throw new Z3Interrupted()
+  }
+  return result
 }
 
 // const model_to_state_values = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>): Promise<Record<number, number>> => {
@@ -70,18 +143,6 @@ export const exact_coefficients = (output: { coefficients: number[], coefficient
     ? output.coefficient_sources.map((c) => BigInt(c))
     : output.coefficients.map((c) => BigInt(c))
 
-export const constraint_or_real_expr_to_smtlib = (tt: TruthTable, c_or_re: ConstraintOrRealExpr): S => {
-  if (c_or_re.tag === 'constraint') {
-    const t = translate_constraint(tt, c_or_re.constraint)
-    return constraint_to_smtlib(t)
-  } else if (c_or_re.tag === 'real_expr') {
-    const t = translate_real_expr(tt, c_or_re.real_expr)
-    return real_expr_to_smtlib(t)
-  } else {
-    return fallthrough('constraint_or_real_expr_to_smtlib', c_or_re)
-  }
-}
-
 export type FancyEvaluatorOutput =
   | { tag: 'undeclared-vars', variables: VariableLists }
   | { tag: 'div0' }
@@ -89,72 +150,91 @@ export type FancyEvaluatorOutput =
   // `undefined_terms` is set when some term of the constraint is undefined in
   // the model (a zero denominator), which is what decided or affected `result`.
   | { tag: 'bool-result', result: boolean, undefined_terms?: true }
+  // The exact value is not known: Z3 ran out of time, left the expression
+  // undecided, or is no longer there. Never shown as false or as a number;
+  // `message` completes the sentence "This ...".
+  | { tag: 'not-evaluated', reason: 'timeout' | 'undecided' | 'unavailable', message: string }
 
-// const constraint_contains_div0 = (c: Constraint): boolean => {
-//   const sub = constraint_contains_div0
-//   const sub_real = real_expr_contains_div0
-//   if (c.tag === 'biconditional') {
-//     return sub(c.left) || sub(c.right)
-//   } else if (c.tag === 'conditional') {
-//     return sub(c.left) || sub(c.right)
-//   } else if (c.tag === 'conjunction') {
-//     return sub(c.left) || sub(c.right)
-//   } else if (c.tag === 'disjunction') {
-//     return sub(c.left) || sub(c.right)
-//   } else if (c.tag === 'equal') {
-//     return sub_real(c.left) || sub_real(c.right)
-//   } else if (c.tag === 'greater_than') {
-//     return sub_real(c.left) || sub_real(c.right)
-//   } else if (c.tag === 'greater_than_or_equal') {
-//     return sub_real(c.left) || sub_real(c.right)
-//   } else if (c.tag === 'less_than') {
-//     return sub_real(c.left) || sub_real(c.right)
-//   } else if (c.tag === 'less_than_or_equal') {
-//     return sub_real(c.left) || sub_real(c.right)
-//   } else if (c.tag === 'negation') {
-//     return sub(c.constraint)
-//   } else if (c.tag === 'not_equal') {
-//     return sub_real(c.left) || sub_real(c.right)
-//   } else {
-//     return fallthrough('constraint_contains_div0', c)
-//   }
-// }
+/** The most time one Evaluate-model row may take, in milliseconds. */
+export const EVALUATE_LIMIT_MS = 2000
 
-// const real_expr_contains_div0 = (e: RealExpr): boolean => {
-//   if (e.tag === 'divide') {
-//     return 
-//   } else if (e.tag === 'given_probability') {
-//   } else if (e.tag === 'literal') {
-//   } else if (e.tag === 'minus') {
-//   } else if (e.tag === 'multiply') {
-//   } else if (e.tag === 'negative') {
-//   } else if (e.tag === 'plus') {
-//   } else if (e.tag === 'power') {
-//   } else if (e.tag === 'probability') {
-//   } else if (e.tag === 'state_variable_sum') {
-//   } else if (e.tag === 'variable') {
-//   } else {
-//     return fallthrough('real_expr_contains_div0', e)
-//   }
-// }
+export type EvaluateOptions = {
+  /** The most time to spend, in milliseconds (default EVALUATE_LIMIT_MS). */
+  limit_ms?: number
+  /** Return a value Z3 left unevaluated as an `unknown` result, not as `not-evaluated`. */
+  keep_unevaluated?: boolean
+  /** Lets the caller stop waiting for a Z3 call that does not return. */
+  guard?: Z3CallGuard
+}
 
-// const constraint_or_real_expr_contains_div0 = (c_or_re: ConstraintOrRealExpr): boolean => {
-//   if (c_or_re.tag === 'constraint') {
-//     return constraint_contains_div0(c_or_re.constraint)
-//   } else if (c_or_re.tag === 'real_expr') {
-//     return real_expr_contains_div0(c_or_re.real_expr)
-//   } else {
-//     return fallthrough('constraint_or_real_expr_contains_div0', c_or_re)
-//   }
-// }
+const seconds_text = (ms: number): string => {
+  const seconds = ms / 1000
+  const text = Number.isInteger(seconds) ? seconds.toString() : seconds.toFixed(1)
+  return `${text} ${text === '1' ? 'second' : 'seconds'}`
+}
+
+export const not_evaluated = (reason: 'timeout' | 'undecided' | 'unavailable', limit_ms: number = EVALUATE_LIMIT_MS): FancyEvaluatorOutput => {
+  const message = reason === 'timeout' ? `could not be evaluated exactly within ${seconds_text(limit_ms)}`
+    : reason === 'undecided' ? 'could not be evaluated exactly (Z3 left it undecided)'
+    : 'could not be evaluated (the solver is busy or was restarted; press Find Model again)'
+  return { tag: 'not-evaluated', reason, message }
+}
+
+// Values read from a model, kept so that each is read (or worked out) once.
+type ModelValues = { constants: Map<string, unknown>, last_state: Map<number, unknown> }
+const model_values = new WeakMap<object, ModelValues>()
+const values_of_model = (model: object): ModelValues => {
+  let values = model_values.get(model)
+  if (values === undefined) {
+    values = { constants: new Map(), last_state: new Map() }
+    model_values.set(model, values)
+  }
+  return values
+}
+
+const real_expr_mentions_state = (expr: RealExpr, index: number): boolean => {
+  const sub = (e: RealExpr): boolean => real_expr_mentions_state(e, index)
+  if (expr.tag === 'state_variable_sum') {
+    return expr.indices.includes(index)
+  } else if (expr.tag === 'literal' || expr.tag === 'variable' || expr.tag === 'probability' || expr.tag === 'given_probability') {
+    return false
+  } else if (expr.tag === 'negative') {
+    return sub(expr.expr)
+  } else if (expr.tag === 'plus' || expr.tag === 'minus' || expr.tag === 'multiply') {
+    return sub(expr.left) || sub(expr.right)
+  } else if (expr.tag === 'divide') {
+    return sub(expr.numerator) || sub(expr.denominator)
+  } else if (expr.tag === 'power') {
+    return sub(expr.base) || sub(expr.exponent)
+  } else {
+    return fallthrough('real_expr_mentions_state', expr)
+  }
+}
+
+const constraint_mentions_state = (c: Constraint, index: number): boolean => {
+  if (c.tag === 'negation') {
+    return constraint_mentions_state(c.constraint, index)
+  } else if (c.tag === 'conjunction' || c.tag === 'disjunction' || c.tag === 'conditional' || c.tag === 'biconditional') {
+    return constraint_mentions_state(c.left, index) || constraint_mentions_state(c.right, index)
+  } else {
+    return real_expr_mentions_state(c.left, index) || real_expr_mentions_state(c.right, index)
+  }
+}
 
 // The given Solver should already have all the other variables inside it declared but if not I will CRY.
+//
+// The model's values are put into the expression and Z3 simplifies the result
+// in its worker thread, where it can be interrupted. (`model.eval` would do the
+// same exact arithmetic on the calling thread, with no limit: for irrational
+// values that froze the page for minutes.) The answer is `not-evaluated` when
+// the time runs out or Z3 leaves the expression undecided.
 export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends string>(
   ctx: Context<CtxKey>,
   model: Model<CtxKey>,
   tt: TruthTable,
   c_or_re: ConstraintOrRealExpr,
   state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+  options?: EvaluateOptions,
 ): Promise<FancyEvaluatorOutput> => {
   const free_sentence_vars = free_sentence_variables_in_constraint_or_real_expr(c_or_re, new LetterSet(), new LetterSet([...tt.letters()]))
   const free_real_vars = free_real_variables_in_constraint_or_real_expr(c_or_re, new Set<string>())
@@ -166,20 +246,95 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
     return { tag: 'undeclared-vars', variables: { sentence: [...free_sentence_vars], real: [...free_real_vars] } }
   }
 
-  const index_to_eliminate = tt.n_states() - 1  // TODO: put this in a function.
-
-  // True when some denominator anywhere in the input is zero in this model.
-  const has_undefined_term = (): boolean => {
-    for (const c of div0_conditions_in_constraint_or_real_expr(c_or_re)) {
-      const translated = translate_constraint(tt, c)
-      const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(tt.n_states(), index_to_eliminate, { tag: 'constraint', constraint: translated })
-      if (eliminated.tag !== 'constraint') throw new Error('Expected constraint after elimination')
-      const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint, state_values), true)  // true = model_completion to evaluate eliminated variables
-      if (result.sexpr() === 'false') {
-        return true
-      }
+  const limit_ms = options?.limit_ms ?? EVALUATE_LIMIT_MS
+  const guard = options?.guard ?? unguarded
+  let timed_out = false
+  const timer = setTimeout(() => {
+    timed_out = true
+    interrupt_z3(ctx)
+  }, limit_ms)
+  try {
+    return await evaluate_in_model(ctx, model, tt, c_or_re, state_values, guard, options?.keep_unevaluated === true)
+  } catch (error) {
+    if (is_interruption(ctx, error)) {
+      return not_evaluated(timed_out ? 'timeout' : 'unavailable', limit_ms)
     }
-    return false
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const evaluate_in_model = async <CtxKey extends string>(
+  ctx: Context<CtxKey>,
+  model: Model<CtxKey>,
+  tt: TruthTable,
+  c_or_re: ConstraintOrRealExpr,
+  state_values: ReadonlyMap<number, Arith<CtxKey>> | undefined,
+  guard: Z3CallGuard,
+  keep_unevaluated: boolean,
+): Promise<FancyEvaluatorOutput> => {
+  // An interrupt left pending (see interrupt_z3) would make the synchronous
+  // `model.eval` below fail with "canceled".
+  await clear_pending_interrupt(ctx, guard)
+  const values = values_of_model(model)
+  const constant = (name: string): Arith<CtxKey> => {
+    let value = values.constants.get(name) as Arith<CtxKey> | undefined
+    if (value === undefined) {
+      // Model completion gives a value to variables Z3 left unassigned (for
+      // example `x` in `0*x = 0`), which would otherwise stay symbolic.
+      value = model.eval(ctx.Const(name, ctx.Real.sort()), true) as Arith<CtxKey>
+      values.constants.set(name, value)
+    }
+    return value
+  }
+  const simplify = (expr: Expr<CtxKey>): Promise<Expr<CtxKey>> => exact_simplify(ctx, expr, guard)
+
+  // The last state has no variable of its own in the solver input: its value
+  // is one minus the others. Work that out once per model, not once per use.
+  const n_states = tt.n_states()
+  const index_last = n_states - 1  // TODO: put this in a function.
+  let last_value = state_values?.get(index_last)
+  const state_value = (index: number): Arith<CtxKey> => {
+    if (index === index_last && last_value !== undefined) {
+      return last_value
+    }
+    return state_values?.get(index) ?? constant(state_index_id(index))
+  }
+  const need_last_state = async (needed: boolean): Promise<void> => {
+    if (!needed || last_value !== undefined) {
+      return
+    }
+    last_value = values.last_state.get(n_states) as Arith<CtxKey> | undefined
+    if (last_value === undefined) {
+      const one = ctx.Real.val(1)
+      const others = Array.from({ length: index_last }, (_, index) => state_value(index))
+      last_value = others.length === 0 ? one
+        : await simplify(ctx.Sub(one, others.length === 1 ? others[0] : ctx.Sum(others[0], ...others.slice(1)))) as Arith<CtxKey>
+      values.last_state.set(n_states, last_value)
+    }
+  }
+  const lookup: ValueLookup<CtxKey> = { state: state_value, variable: (id) => constant(real_variable_id(id)) }
+
+  // true or false when Z3 decides the constraint, undefined when it does not.
+  const truth_value = async (constraint: Constraint): Promise<boolean | undefined> => {
+    const translated = translate_constraint(tt, constraint)
+    await need_last_state(constraint_mentions_state(translated, index_last))
+    const text = (await simplify(constraint_to_bool(ctx, model, translated, undefined, lookup))).sexpr()
+    return text === 'true' ? true : text === 'false' ? false : undefined
+  }
+
+  // 'yes' when some denominator anywhere in the input is zero in this model.
+  const has_undefined_term = async (): Promise<'yes' | 'no' | 'undecided'> => {
+    let undecided = false
+    for (const c of div0_conditions_in_constraint_or_real_expr(c_or_re)) {
+      const nonzero = await truth_value(c)
+      if (nonzero === false) {
+        return 'yes'
+      }
+      undecided ||= nonzero === undefined
+    }
+    return undecided ? 'undecided' : 'no'
   }
 
   if (c_or_re.tag === 'constraint') {
@@ -188,28 +343,30 @@ export const fancy_evaluate_constraint_or_real_expr = async <CtxKey extends stri
     // as `true v undefined` evaluate as division-by-zero.
     const translated = translate_constraint(tt, c_or_re.constraint)
     const guarded = guard_div0_conditions_in_constraint(translated)
-    const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(
-      tt.n_states(),
-      index_to_eliminate,
-      { tag: 'constraint', constraint: guarded },
-    )
-    if (eliminated.tag !== 'constraint') throw new Error('Expected constraint after elimination')
-    const result = model.eval(constraint_to_bool(ctx, model, eliminated.constraint, state_values), true)
-    const is_true = result.sexpr() === 'true'
-    return has_undefined_term() ? { tag: 'bool-result', result: is_true, undefined_terms: true } : { tag: 'bool-result', result: is_true }
+    await need_last_state(constraint_mentions_state(guarded, index_last))
+    const text = (await simplify(constraint_to_bool(ctx, model, guarded, undefined, lookup))).sexpr()
+    if (text !== 'true' && text !== 'false') {
+      return not_evaluated('undecided')
+    }
+    const is_true = text === 'true'
+    // The note is added only when a zero denominator is certain.
+    return await has_undefined_term() === 'yes' ? { tag: 'bool-result', result: is_true, undefined_terms: true } : { tag: 'bool-result', result: is_true }
   }
 
-  if (has_undefined_term()) {
+  const undefined_term = await has_undefined_term()
+  if (undefined_term === 'yes') {
     // found a denominator equal to zero!
     return { tag: 'div0' }
+  } else if (undefined_term === 'undecided') {
+    return not_evaluated('undecided')
   }
 
-  const translated_c_or_re = translate_constraint_or_real_expr(tt, c_or_re)
-  const [_, eliminated] = eliminate_state_variable_index_in_constraint_or_real_expr(tt.n_states(), index_to_eliminate, translated_c_or_re)
-  const to_evaluate_z3 = constraint_or_real_expr_to_z3_expr(ctx, model, eliminated, state_values)
-  const output = await expr_to_assignment(ctx, model, to_evaluate_z3)
-
-  return { tag: 'result', result: output }
+  const translated = translate_real_expr(tt, c_or_re.real_expr)
+  await need_last_state(real_expr_mentions_state(translated, index_last))
+  const value_expr = await simplify(real_expr_to_arith(ctx, model, translated, undefined, lookup))
+  const output = parse_to_assignment(parse_s(value_expr.sexpr()))
+  // Anything but a number means Z3 did not finish the arithmetic.
+  return output.tag === 'unknown' && !keep_unevaluated ? not_evaluated('undecided') : { tag: 'result', result: output }
 }
 
 const int_to_s = (i: number): S => {
@@ -319,43 +476,6 @@ const parse_float = (a: string): Res<number, string> => {
   }
 }
 
-const parse_and_evaluate = (s: S): number => {
-  const [a, b, c, d] = [spv('a'), spv('b'), spv('c'), spv('d')]
-  return match_s(s, [
-    clause<{ a: 'string' }, number>({ a: 'string' }, a, (m) => {
-      return assert_result(parse_float(m('a')))
-    }),
-    clause<{ a: 'string' }, number>({ a: 'string' }, ['-', a], (m) => {
-      return -parse_and_evaluate(m('a'))
-    }),
-    clause<{ a: 'string', b: 'string' }, number>({ a: 'string', b: 'string' }, ['/', a, b], (m) => {
-      return parse_and_evaluate(m('a')) / parse_and_evaluate(m('b'))
-    }),
-    // expect(parse_s('(root-obj (+ (* 8 (^ x 2)) (* 6 x) (- 1)) 2)'))
-    clause<{ a: 's', b: 's', c: 's', d: 'string' }, number>(
-      { a: 's', b: 's', c: 's', d: 'string' },
-      ['root-obj', ['+', ['*', a], ['*', b], c], d],
-      (m) => {
-        const af = parse_and_evaluate(m('a'))
-        const bf = parse_and_evaluate(m('b'))
-        const cf = parse_and_evaluate(m('c'))
-        const di = assert_result(parse_int(m('d')))
-
-        // (-b +- sqrt(b^2 - 4ac)) / 2a
-        const det = bf * bf - 4 * af * cf
-        if (det < 0) {
-          throw new Error('Evaluated value to complex number oops!')
-        } else if (di === 1) {
-          return (-bf - Math.sqrt(det)) / (2 * af)
-        } else if (di === 2) {
-          return (-bf + Math.sqrt(det)) / (2 * af)
-        } else {
-          throw new Error(`Unrecognized root index ${di}!`)
-        }
-      }),
-  ])
-}
-
 // const parse_s_integer = (term: S): number | undefined => {
 //   const a = spv('a')
 //   return match_s(term, [
@@ -431,11 +551,6 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
     clause<{ a: 's' }, ModelAssignmentOutput>({ a: 's' }, ['-', a], (m) => {
       const inner = parse_to_assignment(m('a'))
       return { tag: 'negative', inner }
-    }),
-    clause<{ a: 'string', b: 'string' }, ModelAssignmentOutput>({ a: 'string', b: 'string' }, ['/', a, b], (m) => {
-      const numerator = parse_to_assignment(m('a'))
-      const denominator = parse_to_assignment(m('b'))
-      return { tag: 'rational', numerator, denominator }
     }),
     clause<{ a: 'string', b: 'string' }, ModelAssignmentOutput>({ a: 'string', b: 'string' }, ['/', a, b], (m) => {
       const numerator = parse_to_assignment(m('a'))
@@ -521,7 +636,7 @@ export const model_assignment_output_to_s = (output: ModelAssignmentOutput): S =
   } else if (output.tag === 'rational') {
     return ['/', sub(output.numerator), sub(output.denominator)]
   } else if (output.tag === 'root-obj') {
-    return ['root-obj', ['+', ['*', sub(output.a), ['^', 'x', '2']], ['*', sub(output.b), 'x'], sub(output.c)], '2']
+    return ['root-obj', ['+', ['*', sub(output.a), ['^', 'x', '2']], ['*', sub(output.b), 'x'], sub(output.c)], output.index.toString()]
   } else if (output.tag === 'generic-root-obj') {
     const terms = output.coefficients.map((c, index) => {
       const exp = output.coefficients.length - index - 1
@@ -544,16 +659,111 @@ export const model_assignment_output_to_s = (output: ModelAssignmentOutput): S =
   }
 }
 
-const expr_to_assignment = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, expr: Expr<CtxKey>): Promise<ModelAssignmentOutput> => {
-  // Model completion gives a value to variables Z3 left unassigned (for
-  // example `x` in `0*x = 0`), which would otherwise stay symbolic.
-  const value_expr = await ctx.simplify(model.eval(expr, true))
-  const parsed_s = parse_s(value_expr.sexpr())
-  const value = parse_to_assignment(parsed_s)
-  return value
+const polynomial_text = (coefficients: bigint[]): string => {
+  const degree = coefficients.length - 1
+  let text = ''
+  coefficients.forEach((c, index) => {
+    if (c === 0n) {
+      return
+    }
+    const exp = degree - index
+    const size = c < 0n ? -c : c
+    const power = exp === 1 ? 'x' : `x^${exp}`
+    const term = exp === 0 ? size.toString() : size === 1n ? power : `${size}*${power}`
+    text += text === '' ? (c < 0n ? `-${term}` : term) : (c < 0n ? ` - ${term}` : ` + ${term}`)
+  })
+  return text === '' ? '0' : text
 }
 
-export const model_to_assigned_exprs = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>): Promise<[number, Expr<CtxKey>][]> => {
+/**
+ * A value that Z3 left unevaluated (the `s` of an `unknown` output) in the
+ * notation of the model table, for example `1 - Root #1 of (2*x^65 - 1)`.
+ * Z3 leaves a value like that when working it out would give an algebraic
+ * number of too high a degree. The text is exact: nothing is approximated,
+ * and a part that is not recognized is given as Z3 printed it.
+ */
+export const unevaluated_value_text = (s: S): string => {
+  // A text and how tightly it binds: 0 a sum, 1 a product or quotient,
+  // 2 the same with a leading minus sign, 3 a power or a root, 4 a plain number.
+  type Part = [string, number]
+  const wrap = ([text, level]: Part, at_least: number): string => level >= at_least ? text : `(${text})`
+  const as_printed = (t: S): Part => [s_to_string(t, false), 4]
+
+  const number = (output: ModelAssignmentOutput): Part | undefined => {
+    if (output.tag === 'literal') {
+      return [literal_text(output), 4]
+    } else if (output.tag === 'negative') {
+      const inner = number(output.inner)
+      return inner === undefined ? undefined : [`-${wrap(inner, 1)}`, 2]
+    } else if (output.tag === 'rational') {
+      const [numerator, denominator] = [number(output.numerator), number(output.denominator)]
+      return numerator === undefined || denominator === undefined ? undefined : [`${wrap(numerator, 4)}/${wrap(denominator, 4)}`, 1]
+    } else if (output.tag === 'generic-root-obj') {
+      return [`Root #${output.index} of (${polynomial_text(exact_coefficients(output))})`, 3]
+    }
+    return undefined
+  }
+
+  const part = (t: S): Part => {
+    let parsed: ModelAssignmentOutput | undefined
+    try {
+      parsed = parse_to_assignment(t)
+    } catch {
+      parsed = undefined
+    }
+    const as_number = parsed === undefined ? undefined : number(parsed)
+    if (as_number !== undefined) {
+      return as_number
+    }
+    if (!Array.isArray(t) || t.length < 2 || typeof t[0] !== 'string') {
+      return as_printed(t)
+    }
+    const parts = t.slice(1).map(part)
+    const op = t[0]
+    const negated = (p: Part): Part => p[1] === 2 ? [p[0].slice(1), 1] : [`-${wrap(p, 1)}`, 2]
+    if (op === '+' || (op === '-' && parts.length >= 2)) {
+      let text = wrap(parts[0], 0)
+      for (const p of parts.slice(1)) {
+        // Subtracting, or adding something that starts with a minus sign.
+        const minus = (op === '-') !== (p[1] === 2)
+        const term: Part = p[1] === 2 ? [p[0].slice(1), 1] : p
+        text += `${minus ? ' - ' : ' + '}${wrap(term, 1)}`
+      }
+      return [text, 0]
+    } else if (op === '-') {
+      return negated(parts[0])
+    } else if (op === '*') {
+      // A leading -1 or 1 is a sign, not a factor.
+      let negative = false
+      let factors = parts
+      while (factors.length > 1 && (factors[0][0] === '-1' || factors[0][0] === '1')) {
+        negative = negative !== (factors[0][0] === '-1')
+        factors = factors.slice(1)
+      }
+      if (factors[0][1] === 2) {
+        negative = !negative
+        factors = [[factors[0][0].slice(1), 1], ...factors.slice(1)]
+      }
+      const product: Part = factors.length === 1 ? factors[0] : [factors.map((p, index) => wrap(p, index === 0 ? 1 : 3)).join('*'), 1]
+      return negative ? negated(product) : product
+    } else if (op === '/' && parts.length === 2) {
+      return [`${wrap(parts[0], 1)}/${wrap(parts[1], 3)}`, 1]
+    } else if (op === '^' && parts.length === 2) {
+      return [`${wrap(parts[0], 4)}^${wrap(parts[1], 4)}`, 3]
+    }
+    return as_printed(t)
+  }
+
+  try {
+    return part(s)[0]
+  } catch {
+    return s_to_string(s, false)
+  }
+}
+
+// The values of the state variables a_1, a_2, ... in a model, as exact Z3
+// numbers. `guard` lets the caller stop waiting (see WrappedSolver.solve).
+export const model_to_assigned_exprs = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, guard: Z3CallGuard = unguarded): Promise<[number, Expr<CtxKey>][]> => {
   const assigned_exprs: [number, Expr<CtxKey>][] = []
   for (const decl of model.decls()) {
     if (decl.arity() !== 0) {
@@ -572,17 +782,18 @@ export const model_to_assigned_exprs = async <CtxKey extends string>(ctx: Contex
     // Variable names are 1-indexed (a_1, a_2, ...) but internal indices are 0-indexed
     const index = parsed_index - 1
 
-    assigned_exprs.push([index, await ctx.simplify(model.eval(decl.call()))])
+    assigned_exprs.push([index, await exact_simplify(ctx, model.eval(decl.call()), guard)])
   }
 
   return assigned_exprs
 }
 
-export const model_to_assignments = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>): Promise<Record<number, ModelAssignmentOutput>> => {
+export const model_to_assignments = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, guard: Z3CallGuard = unguarded): Promise<Record<number, ModelAssignmentOutput>> => {
   const assignments_map: Record<number, ModelAssignmentOutput> = {}
-  const assigned_exprs = await model_to_assigned_exprs(ctx, model)
+  const assigned_exprs = await model_to_assigned_exprs(ctx, model, guard)
   for (const [index, expr] of assigned_exprs) {
-    assignments_map[index] = await expr_to_assignment(ctx, model, expr)
+    // `expr` is already the simplified value of the variable.
+    assignments_map[index] = parse_to_assignment(parse_s(expr.sexpr()))
   }
   return assignments_map
 }
@@ -637,11 +848,175 @@ const big_q_to_assignment = (r: BigQ): ModelAssignmentOutput => {
 const big_q_to_z3 = <CtxKey extends string>(ctx: Context<CtxKey>, r: BigQ): Arith<CtxKey> =>
   r.d === 1n ? ctx.Real.val(r.n.toString()) : ctx.Div(ctx.Real.val(r.n.toString()), ctx.Real.val(r.d.toString()))
 
+// ---------- exact check of a model against the constraints ----------
+// Thrown when a model cannot be checked with exact rational arithmetic.
+class CannotCheckModel extends Error {}
+
+const big_add = (a: BigQ, b: BigQ): BigQ => big_q(a.n * b.d + b.n * a.d, a.d * b.d)
+const big_neg = (a: BigQ): BigQ => ({ n: -a.n, d: a.d })
+const big_compare = (a: BigQ, b: BigQ): number => {
+  const difference = a.n * b.d - b.n * a.d
+  return difference < 0n ? -1 : difference > 0n ? 1 : 0
+}
+// The most digits (in bits) a power may have before the check is skipped.
+const MAX_CHECKED_POWER_BITS = 200_000
+
+/**
+ * Whether a model satisfies the constraints, decided with exact rational
+ * arithmetic and independently of Z3. `translated` are the user's constraints
+ * after `translate`. The answer is undefined when it cannot be decided this
+ * way: some value is irrational, a literal or exponent is unusual, or a value
+ * depends on a division by zero that the guards do not settle.
+ *
+ * A term with a zero denominator has no value, and a comparison with such a
+ * term is left open, so `true` and `false` here never depend on how Z3 reads
+ * a division by zero.
+ */
+export const model_satisfies_constraints = (
+  tt: TruthTable,
+  translated: Constraint[],
+  regular: boolean,
+  state_assignments: Record<number, ModelAssignmentOutput>,
+  variable: (id: string) => ModelAssignmentOutput | undefined,
+): boolean | undefined => {
+  const n_states = tt.n_states()
+  const index_last = n_states - 1
+  const states: BigQ[] = []
+  let total = big_q(0n)
+  for (let index = 0; index < n_states; index++) {
+    const assigned = state_assignments[index]
+    let value = assigned === undefined ? undefined : assignment_to_big_q(assigned)
+    if (value === undefined) {
+      if (assigned !== undefined || index !== index_last) {
+        return undefined
+      }
+      // The solver input leaves the last state out: it is one minus the others.
+      value = big_add(big_q(1n), big_neg(total))
+    }
+    states.push(value)
+    total = big_add(total, value)
+  }
+  if (total.n !== total.d || states.some((value) => value.n < 0n || (regular && value.n === 0n))) {
+    return false
+  }
+  // Over a common denominator a probability is a sum of integers.
+  let denominator = 1n
+  for (const value of states) {
+    denominator = denominator / big_gcd(denominator, value.d) * value.d
+  }
+  const numerators = states.map((value) => value.n * (denominator / value.d))
+
+  // A real value, or undefined when a denominator inside it is zero.
+  const real = (expr: RealExpr): BigQ | undefined => {
+    if (expr.tag === 'literal') {
+      const value = assignment_to_big_q({ tag: 'literal', value: expr.value, source: expr.source ?? expr.value.toString() })
+      if (value === undefined) throw new CannotCheckModel()
+      return value
+    } else if (expr.tag === 'variable') {
+      const assigned = variable(expr.id)
+      const value = assigned === undefined ? undefined : assignment_to_big_q(assigned)
+      if (value === undefined) throw new CannotCheckModel()
+      return value
+    } else if (expr.tag === 'state_variable_sum') {
+      let sum = 0n
+      for (const index of expr.indices) {
+        const numerator = numerators[index]
+        if (numerator === undefined) throw new CannotCheckModel()
+        sum += numerator
+      }
+      return big_q(sum, denominator)
+    } else if (expr.tag === 'negative') {
+      const inner = real(expr.expr)
+      return inner === undefined ? undefined : big_neg(inner)
+    } else if (expr.tag === 'plus' || expr.tag === 'minus' || expr.tag === 'multiply') {
+      const left = real(expr.left)
+      const right = real(expr.right)
+      if (left === undefined || right === undefined) return undefined
+      return expr.tag === 'plus' ? big_add(left, right) : expr.tag === 'minus' ? big_add(left, big_neg(right)) : big_mul(left, right)
+    } else if (expr.tag === 'divide') {
+      const numerator = real(expr.numerator)
+      const divisor = real(expr.denominator)
+      if (numerator === undefined || divisor === undefined || divisor.n === 0n) return undefined
+      return big_div(numerator, divisor)
+    } else if (expr.tag === 'power') {
+      const exponent = checked_integer_exponent(expr.base, expr.exponent)
+      const base = real(expr.base)
+      if (base === undefined || (exponent < 0 && base.n === 0n)) return undefined
+      const size = Math.abs(exponent)
+      if ((base.n.toString(2).length + base.d.toString(2).length) * size > MAX_CHECKED_POWER_BITS) throw new CannotCheckModel()
+      const power = big_q(base.n ** BigInt(size), base.d ** BigInt(size))
+      return exponent < 0 ? big_div(big_q(1n), power) : power
+    } else {
+      // A probability that was not translated to states.
+      throw new CannotCheckModel()
+    }
+  }
+
+  // true, false, or undefined when a side of a comparison has no value.
+  const holds = (c: Constraint): boolean | undefined => {
+    if (c.tag === 'negation') {
+      const inner = holds(c.constraint)
+      return inner === undefined ? undefined : !inner
+    } else if (c.tag === 'conjunction') {
+      const left = holds(c.left)
+      const right = holds(c.right)
+      return left === false || right === false ? false : left === undefined || right === undefined ? undefined : true
+    } else if (c.tag === 'disjunction') {
+      const left = holds(c.left)
+      const right = holds(c.right)
+      return left === true || right === true ? true : left === undefined || right === undefined ? undefined : false
+    } else if (c.tag === 'conditional') {
+      const left = holds(c.left)
+      const right = holds(c.right)
+      return left === false || right === true ? true : left === undefined || right === undefined ? undefined : false
+    } else if (c.tag === 'biconditional') {
+      const left = holds(c.left)
+      const right = holds(c.right)
+      return left === undefined || right === undefined ? undefined : left === right
+    } else {
+      const left = real(c.left)
+      const right = real(c.right)
+      if (left === undefined || right === undefined) return undefined
+      const order = big_compare(left, right)
+      return c.tag === 'equal' ? order === 0
+        : c.tag === 'not_equal' ? order !== 0
+        : c.tag === 'less_than' ? order < 0
+        : c.tag === 'less_than_or_equal' ? order <= 0
+        : c.tag === 'greater_than' ? order > 0
+        : order >= 0
+    }
+  }
+
+  try {
+    let undecided = false
+    for (const constraint of translated) {
+      // The guarded form is what the classic solver input asserts.
+      const value = holds(guard_div0_conditions_in_constraint(constraint))
+      if (value === false) {
+        return false
+      }
+      undecided ||= value === undefined
+    }
+    return undecided ? undefined : true
+  } catch (error) {
+    if (!(error instanceof CannotCheckModel)) {
+      console.error('Unable to check the model exactly', error)
+    }
+    return undefined
+  }
+}
+
 const lift_reduced_model = async <CtxKey extends string>(
   ctx: Context<CtxKey>,
   model: Model<CtxKey>,
   lift: Extract<ModelLift, { kind: 'reduced' }>,
+  guard: Z3CallGuard = unguarded,
 ): Promise<{ state_assignments: Record<number, ModelAssignmentOutput>, state_values: Map<number, Arith<CtxKey>> }> => {
+  // Every piece of exact arithmetic runs in Z3's worker thread, where the time
+  // limit can interrupt it. Only single values are read on this thread.
+  const simplify = async (expr: Expr<CtxKey>): Promise<Arith<CtxKey>> => await exact_simplify(ctx, expr, guard) as Arith<CtxKey>
+  const model_value = (name: string): Arith<CtxKey> => model.eval(ctx.Const(name, ctx.Real.sort()), true) as Arith<CtxKey>
+
   // 1. Evaluate every clique bucket value in the reduced model.
   const raw_bucket_vals: Arith<CtxKey>[][] = []
   for (const clique of lift.cliques) {
@@ -652,13 +1027,11 @@ const lift_reduced_model = async <CtxKey extends string>(
       } else if (be.kind === 'one') {
         vals.push(ctx.Real.val(1))
       } else if (be.kind === 'var') {
-        const v = await ctx.simplify(model.eval(ctx.Const(be.name, ctx.Real.sort()), true)) as Arith<CtxKey>
-        vals.push(v)
+        vals.push(await simplify(model_value(be.name)))
       } else {
-        const other_exprs = be.others.map(nm => ctx.Const(nm, ctx.Real.sort()))
+        const other_exprs = be.others.map(model_value)
         const sum_expr = other_exprs.length === 1 ? other_exprs[0] : ctx.Sum(other_exprs[0], ...other_exprs.slice(1))
-        const v = await ctx.simplify(model.eval(ctx.Sub(ctx.Real.val(1), sum_expr), true)) as Arith<CtxKey>
-        vals.push(v)
+        vals.push(await simplify(ctx.Sub(ctx.Real.val(1), sum_expr)))
       }
     }
     raw_bucket_vals.push(vals)
@@ -668,10 +1041,10 @@ const lift_reduced_model = async <CtxKey extends string>(
   let bucket_probs: Arith<CtxKey>[][]
   if (lift.projective && raw_bucket_vals.length === 1) {
     const vals = raw_bucket_vals[0]
-    const total = vals.length === 1 ? vals[0] : await ctx.simplify(ctx.Sum(vals[0], ...vals.slice(1))) as Arith<CtxKey>
+    const total = vals.length === 1 ? vals[0] : await simplify(ctx.Sum(vals[0], ...vals.slice(1)))
     const norm: Arith<CtxKey>[] = []
     for (const v of vals) {
-      norm.push(await ctx.simplify(ctx.Div(v, total)) as Arith<CtxKey>)
+      norm.push(await simplify(ctx.Div(v, total)))
     }
     bucket_probs = [norm]
   } else {
@@ -689,7 +1062,7 @@ const lift_reduced_model = async <CtxKey extends string>(
       } else if (bs.length === 1) {
         svals.push(clique_vals[bs[0]])
       } else {
-        svals.push(await ctx.simplify(ctx.Sum(clique_vals[bs[0]], ...bs.slice(1).map(bi => clique_vals[bi]))) as Arith<CtxKey>)
+        svals.push(await simplify(ctx.Sum(clique_vals[bs[0]], ...bs.slice(1).map(bi => clique_vals[bi]))))
       }
     }
     sep_probs.push(svals)
@@ -773,7 +1146,7 @@ const lift_reduced_model = async <CtxKey extends string>(
         const raw = den_factors.length === 0
           ? num_expr
           : ctx.Div(num_expr, den_factors.length === 1 ? den_factors[0] : ctx.Product(den_factors[0], ...den_factors.slice(1)))
-        arith = await ctx.simplify(raw) as Arith<CtxKey>
+        arith = await simplify(raw)
       }
       entry = { assign: parse_to_assignment(parse_s(arith.sexpr())), arith }
       cache.set(key, entry)
@@ -784,19 +1157,11 @@ const lift_reduced_model = async <CtxKey extends string>(
   return { state_assignments, state_values }
 }
 
-const constraint_or_real_expr_to_z3_expr = <CtxKey extends string>(
-  ctx: Context<CtxKey>,
-  model: Model<CtxKey>,
-  c_or_re: ConstraintOrRealExpr,
-  state_values?: ReadonlyMap<number, Arith<CtxKey>>,
-): Expr<CtxKey> => {
-  if (c_or_re.tag === 'constraint') {
-    return constraint_to_bool(ctx, model, c_or_re.constraint, state_values)
-  } else if (c_or_re.tag === 'real_expr') {
-    return real_expr_to_arith(ctx, model, c_or_re.real_expr, state_values)
-  } else {
-    return fallthrough('constraint_or_real_expr_to_z3_expr', c_or_re)
-  }
+// Where the evaluator gets the value of a state or of a real variable. Without
+// one, the expression is built over Z3 constants, as the solver input is.
+type ValueLookup<CtxKey extends string> = {
+  state(index: number): Arith<CtxKey>
+  variable(id: string): Arith<CtxKey>
 }
 
 export const real_expr_to_arith = <CtxKey extends string>(
@@ -804,8 +1169,9 @@ export const real_expr_to_arith = <CtxKey extends string>(
   model: Model<CtxKey>,
   expr: RealExpr,
   state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+  lookup?: ValueLookup<CtxKey>,
 ): Arith<CtxKey> => {
-  const sub = (expr: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, expr, state_values)
+  const sub = (expr: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, expr, state_values, lookup)
   if (expr.tag === 'divide') {
     return ctx.Div(sub(expr.numerator), sub(expr.denominator))
   } else if (expr.tag === 'given_probability') {
@@ -837,13 +1203,13 @@ export const real_expr_to_arith = <CtxKey extends string>(
       return ctx.Real.val(0)
     } else {
       const state_arith = (state_index: number): Arith<CtxKey> =>
-        state_values?.get(state_index) ?? ctx.Const(state_index_id(state_index), ctx.Real.sort())
+        lookup?.state(state_index) ?? state_values?.get(state_index) ?? ctx.Const(state_index_id(state_index), ctx.Real.sort())
       const first_var_expr = state_arith(expr.indices[0])
       const rest_var_exprs = expr.indices.slice(1).map(state_arith)
       return ctx.Sum(first_var_expr, ...rest_var_exprs)
     }
   } else if (expr.tag === 'variable') {
-    return ctx.Const(real_variable_id(expr.id), ctx.Real.sort())
+    return lookup?.variable(expr.id) ?? ctx.Const(real_variable_id(expr.id), ctx.Real.sort())
   } else {
     return fallthrough('real_expr_to_arith', expr)
   }
@@ -854,9 +1220,10 @@ export const constraint_to_bool = <CtxKey extends string>(
   model: Model<CtxKey>,
   c: Constraint,
   state_values?: ReadonlyMap<number, Arith<CtxKey>>,
+  lookup?: ValueLookup<CtxKey>,
 ): Bool<CtxKey> => {
-  const sub = (c: Constraint): Bool<CtxKey> => constraint_to_bool(ctx, model, c, state_values)
-  const sub_real = (e: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, e, state_values)
+  const sub = (c: Constraint): Bool<CtxKey> => constraint_to_bool(ctx, model, c, state_values, lookup)
+  const sub_real = (e: RealExpr): Arith<CtxKey> => real_expr_to_arith(ctx, model, e, state_values, lookup)
   if (c.tag === 'biconditional') {
     return ctx.Iff(sub(c.left), sub(c.right))
   } else if (c.tag === 'conditional') {
@@ -936,7 +1303,7 @@ export const pr_sat_with_options = async <CtxKey extends string>(
   if (result === 'sat') {
     const model = solver.model()
 
-    const elim_var_value = await fancy_evaluate_constraint_or_real_expr(ctx, model, tt, { tag: 'real_expr', real_expr: redef })
+    const elim_var_value = await fancy_evaluate_constraint_or_real_expr(ctx, model, tt, { tag: 'real_expr', real_expr: redef }, undefined, { limit_ms: timeout_ms, keep_unevaluated: true })
     if (elim_var_value.tag !== 'result') {
       throw new Error('Oh no error when trying to calculate eliminated variable!')
     }
@@ -980,18 +1347,93 @@ export type WrappedSolverResult =
     state_assignments: Record<number, ModelAssignmentOutput>
     // Values of the user's real variables, keyed by variable name.
     variable_assignments: Record<string, ModelAssignmentOutput>
-    evaluate(tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput>
+    // Never blocks the page: the answer is `not-evaluated` when the exact
+    // value is not found within `limit_ms` (default EVALUATE_LIMIT_MS).
+    evaluate(tt: TruthTable, c_or_re: ConstraintOrRealExpr, options?: { limit_ms?: number, keep_unevaluated?: boolean }): Promise<FancyEvaluatorOutput>
   }
   | { status: 'unsat' }
-  // `reason` is Z3's own explanation, e.g. 'timeout'.
-  | { status: 'unknown', reason?: string }
+  // `reason` is Z3's own explanation, or 'timeout' when the time limit ran
+  // out. `found_sat` is set when Z3 answered SAT but the exact values of the
+  // model could not be worked out within the time limit.
+  | { status: 'unknown', reason?: string, found_sat?: true }
+  // When Z3 itself failed, `message` starts with SOLVER_FAILED_PREFIX.
   | { status: 'exception', message: string }
   | { status: 'cancelled' }
 
-/** The largest part of the time limit that the short attempts may use together. */
+/**
+ * The largest part of the time limit that the short attempts may use together.
+ * The deep sum-sign attempts (`remaining_share`) come on top of it: each may
+ * use its own share of the time that is left when it starts.
+ */
 export const PORTFOLIO_SHARE = 0.25
 // How long past its own limit a short attempt may run before it is interrupted.
 const BACKSTOP_MS = 200
+// The shortest time a scaled short attempt is given.
+const MIN_ATTEMPT_MS = 20
+// After SAT on an attempt that is not the last, the part of the remaining time
+// that working out the model's exact values may use before the next attempt.
+const MODEL_SHARE = 0.5
+
+/** How the message of an 'exception' result starts when Z3 itself failed. */
+export const SOLVER_FAILED_PREFIX = 'The solver stopped unexpectedly'
+/**
+ * The largest solver input given to Z3, in bytes. The text is copied onto
+ * Z3's 20 MB WebAssembly stack, and overrunning that corrupts the instance.
+ */
+export const MAX_SOLVER_INPUT_BYTES = 16 * 1024 * 1024
+// When the time limit runs out: how long before Z3 is interrupted (its own
+// timeout normally answers first), how long an interrupted call may take
+// before the solve answers without it, and how long after the interrupt a
+// call that has still not returned is given up and Z3 is replaced.
+const LIMIT_GRACE_MS = 100
+const LIMIT_SETTLE_MS = 300
+const ABANDON_AFTER_INTERRUPT_MS = 1000
+
+const solver_input_bytes = (input: string): number =>
+  // Solver inputs are ASCII; only count exactly when it could matter.
+  input.length * 3 <= MAX_SOLVER_INPUT_BYTES ? input.length : new TextEncoder().encode(input).length
+
+// Errors after which a Z3 instance cannot be used again, in plain words.
+const z3_failure_reason = (error: unknown): string | undefined => {
+  const text = String((error as { message?: unknown } | null | undefined)?.message ?? error)
+  if (/maximum call stack|stack overflow/i.test(text)) {
+    return 'Z3 ran out of stack space'
+  } else if (/cannot enlarge memory|out of memory|\boom\b|allocation failed/i.test(text)) {
+    return 'Z3 ran out of memory'
+  } else if (/abort|memory access out of bounds|unreachable|table index is out of bounds|null function|RuntimeError/i.test(text)) {
+    return `Z3 reported "${text.length > 120 ? `${text.slice(0, 120)}...` : text}"`
+  }
+  return undefined
+}
+
+const solver_failed_message = (reason: string): string => `${SOLVER_FAILED_PREFIX}: ${reason}.`
+
+// Why a running solve stops waiting for Z3.
+type StopReason =
+  | { kind: 'timeout' }
+  | { kind: 'failed', message: string }
+  | { kind: 'replaced' }  // a cancel has already loaded a fresh Z3 instance
+
+class SolveStopped extends Error {
+  constructor(readonly reason: StopReason) {
+    super(`The solve stopped (${reason.kind})`)
+  }
+}
+
+/** Decides exactly whether a model satisfies the user's constraints; undefined when it cannot tell. */
+export type ModelCheck = (
+  state_assignments: Record<number, ModelAssignmentOutput>,
+  variable: (id: string) => ModelAssignmentOutput | undefined,
+) => boolean | undefined
+
+export type SolveOptions = {
+  /** When the time limit started (performance.now()); default: when solve is called. */
+  started?: number
+  /** Applied to a SAT answer from every input except the classic one; a model that fails it is discarded. */
+  check_model?: ModelCheck
+  /** The classic input, when `smtlib_string` is not it. Used if the model from `smtlib_string` fails the check. */
+  classic_input?: string
+}
 
 /** One short try with an alternative input, before the fallback input. */
 export type SolverAttempt = {
@@ -1042,12 +1484,15 @@ export const pr_sat_wrapped = async (
   options?: Partial<SolverOptions2>,
 ): Promise<PrSATResult> => {
   const { regular, timeout_ms, abort_signal, cancel_fallback, onTranslated } = { ...DEFAULT_SOLVER_OPTIONS2, ...(options ?? {}) }
+  // The time limit covers everything from here on: building the solver
+  // inputs, solving, and working out the exact values of the model.
+  const started = performance.now()
 
   const translated = translate(tt, constraints)
   onTranslated?.(translated)
   const index_to_eliminate = tt.n_states() - 1  // Only this works right now!
   const enriched_constraints = enrich_constraints(tt, index_to_eliminate, regular, translated)
-  const [redef, elim_constraints] = eliminate_state_variable_index(tt.n_states(), index_to_eliminate, enriched_constraints)
+  const [, elim_constraints] = eliminate_state_variable_index(tt.n_states(), index_to_eliminate, enriched_constraints)
 
   const smtlib_lines = constraints_to_smtlib_lines(tt, index_to_eliminate, elim_constraints)
   const smtlib_string = smtlib_lines.map((s) => s_to_string(s, false)).join('\n')
@@ -1057,35 +1502,59 @@ export const pr_sat_wrapped = async (
     extra: enriched_constraints,
     eliminated: elim_constraints,
   }
+  const without_model = (solver_output: WrappedSolverResult): PrSATResult => ({
+    constraints: output_constraints,
+    smtlib_input: smtlib_string + `\n(check-sat)`,
+    solver_output,
+  })
 
   const plan = build_solver_plan(tt, constraints, regular, smtlib_string)
   if (plan.instant_unsat) {
-    return {
-      constraints: output_constraints,
-      smtlib_input: smtlib_string + `\n(check-sat)`,
-      solver_output: { status: 'unsat' },
-    }
+    return without_model({ status: 'unsat' })
   }
 
-  const result = await solver.solve(plan.fallback_smtlib, timeout_ms, abort_signal, cancel_fallback, plan.attempts, plan.fallback_lift)
+  const result = await solver.solve(plan.fallback_smtlib, timeout_ms, abort_signal, cancel_fallback, plan.attempts, plan.fallback_lift, {
+    started,
+    // A safety net under the reductions: a model from any input but the
+    // classic one is checked against the constraints before it is accepted.
+    check_model: (state_assignments, variable) => model_satisfies_constraints(tt, translated, regular, state_assignments, variable),
+    classic_input: plan.fallback_smtlib === smtlib_string ? undefined : smtlib_string,
+  })
 
   if (result.status === 'sat') {
+    // Reading the remaining values counts against the same time limit.
+    const read = async (real_expr: RealExpr): Promise<ModelAssignmentOutput | WrappedSolverResult> => {
+      const limit_ms = Math.max(1, Math.round(timeout_ms - (performance.now() - started)))
+      const value = await result.evaluate(tt, { tag: 'real_expr', real_expr }, { limit_ms, keep_unevaluated: true })
+      if (abort_signal?.aborted) {
+        return { status: 'cancelled' }
+      } else if (value.tag === 'not-evaluated') {
+        return value.reason === 'unavailable'
+          ? { status: 'exception', message: solver_failed_message('the model was lost when Z3 was restarted') }
+          : { status: 'unknown', reason: 'timeout', found_sat: true }
+      } else if (value.tag !== 'result') {
+        throw new Error('Unable to read a value from the model.')
+      }
+      return value.result
+    }
+
     let state_assignments = result.state_assignments
     if (state_assignments[index_to_eliminate] === undefined) {
-      const elim_var_value = await result.evaluate(tt, { tag: 'real_expr', real_expr: redef })
-      if (elim_var_value.tag !== 'result') {
-        throw new Error('Oh no error when trying to calculate eliminated variable!')
+      // One minus the other states; see evaluate_in_model.
+      const value = await read({ tag: 'state_variable_sum', indices: [index_to_eliminate] })
+      if ('status' in value) {
+        return without_model(value)
       }
-      state_assignments = { ...state_assignments, [index_to_eliminate]: elim_var_value.result }
+      state_assignments = { ...state_assignments, [index_to_eliminate]: value }
     }
 
     const variable_assignments: Record<string, ModelAssignmentOutput> = {}
     for (const id of tt.variables.real) {
-      const value = await result.evaluate(tt, { tag: 'real_expr', real_expr: { tag: 'variable', id } })
-      if (value.tag !== 'result') {
-        throw new Error(`Unable to read the value of variable '${id}' from the model.`)
+      const value = await read({ tag: 'variable', id })
+      if ('status' in value) {
+        return without_model(value)
       }
-      variable_assignments[id] = value.result
+      variable_assignments[id] = value
     }
 
     return {
@@ -1098,11 +1567,7 @@ export const pr_sat_wrapped = async (
       }
     }
   } else {
-    return {
-      constraints: output_constraints,
-      smtlib_input: smtlib_string + `\n(check-sat)`,
-      solver_output: result,
-    }
+    return without_model(result)
   }
 }
 
@@ -1166,17 +1631,63 @@ export const run_solve_cancel_logic = async <R>(
 
 type Z3Interface = Z3HighLevel & Z3LowLevel
 
+// The parts of Z3's Emscripten module that this file reaches into.
+type Z3Worker = { onerror?: ((event: unknown) => unknown) | null }
+type Z3Threads = {
+  terminateAllThreads?: () => void
+  runningWorkers?: Z3Worker[]
+  unusedWorkers?: Z3Worker[]
+  loadWasmModuleToWorker?: (worker: Z3Worker) => unknown
+}
+type Z3Module = { PThread?: Z3Threads, async_cancel?: (reason?: unknown) => void }
+const z3_module = (z3_interface: Z3Interface | undefined): Z3Module | undefined =>
+  (z3_interface as { em?: Z3Module } | undefined)?.em
+
 // Stops the worker threads of a Z3 instance that is being replaced. Without
 // this the old instance keeps its 2 GB heap and threads (possibly still
 // running an abandoned solve) for as long as the page stays open.
 const terminate_z3_threads = (z3_interface: Z3Interface | undefined): void => {
   try {
-    const em = (z3_interface as { em?: { PThread?: { terminateAllThreads?: () => void } } } | undefined)?.em
-    em?.PThread?.terminateAllThreads?.()
+    z3_module(z3_interface)?.PThread?.terminateAllThreads?.()
   } catch (error) {
     console.error('Unable to stop the previous Z3 instance', error)
   }
 }
+
+// Shuts off the low-level API of a Z3 instance that has failed. After an abort
+// a call into it may never return (Z3.solver_dec_ref blocked the calling
+// thread for good after an out-of-memory abort in Z3.solver_from_string), and
+// z3-solver calls into it from its garbage-collection finalizers. Those
+// ignore a thrown error.
+const disable_z3_instance = (z3_interface: Z3Interface | undefined): void => {
+  const low_level = (z3_interface as { Z3?: Record<string, unknown> } | undefined)?.Z3
+  if (low_level === undefined || low_level === null) {
+    return
+  }
+  try {
+    for (const name of Object.keys(low_level)) {
+      if (typeof low_level[name] === 'function') {
+        low_level[name] = () => {
+          throw new Error('This Z3 instance has stopped working and was shut down')
+        }
+      }
+    }
+  } catch (error) {
+    console.error('Unable to shut down the failed Z3 instance', error)
+  }
+}
+
+const error_text = (error: unknown): string => String((error as { message?: unknown } | null | undefined)?.message ?? error)
+
+class SolverInputTooLarge extends Error {
+  constructor(bytes: number) {
+    const megabytes = (n: number): string => (n / (1024 * 1024)).toFixed(0)
+    super(`The solver input is too large for Z3 (${megabytes(bytes)} MB; the most is ${megabytes(MAX_SOLVER_INPUT_BYTES)} MB). Try fewer sentence letters or simpler constraints.`)
+  }
+}
+
+// `reason` of the 'unknown' result of an attempt whose model failed the check.
+const MODEL_CHECK_FAILED = 'model check failed'
 
 export class WrappedSolver {
   private reinitialize_in_flight: Promise<void> | undefined
@@ -1184,6 +1695,26 @@ export class WrappedSolver {
   // a context, so a context per solve exhausts Z3's fixed 2 GB heap after
   // roughly two hundred solves.
   private context: Context<'main'> | undefined
+  // Z3 instances that have failed (a dead worker thread, corrupted memory)
+  // and must not be used again.
+  private failed = new WeakSet<object>()
+  // Workers (and thread pools) whose errors are already reported to us.
+  private watched = new WeakSet<object>()
+  // Asynchronous Z3 calls on the current instance that have not returned.
+  private calls_in_flight = 0
+  private generation = 0
+  // Ends the wait of the solve that is running, if any.
+  private stop_solve: ((reason: StopReason) => void) | undefined
+  // Set by a solve that answered at the time limit while Z3 was still busy:
+  // done once Z3 has returned, or has been replaced because it did not.
+  private settling: Promise<void> | undefined
+  // Evaluations run one at a time.
+  private evaluations: Promise<void> = Promise.resolve()
+  // Solves that have not answered yet, and all solves started so far. An
+  // evaluation does not run during a solve, and one that was still waiting
+  // for its turn when a solve started is dropped.
+  private solves_running = 0
+  private solves_started = 0
 
   constructor(private z3_interface: Z3Interface | undefined, private readonly init: () => Promise<Z3Interface | undefined>) {
   }
@@ -1196,14 +1727,15 @@ export class WrappedSolver {
     return this.context
   }
 
-  // One tactic object of each kind per context, reused by every solve.
+  // A tactic retains solver parameters, including options omitted by the next
+  // strategy. Only reuse it for the same combination of tactic and options.
   private tactics = new Map<string, Tactic<'main'>>()
 
   private make_solver(ctx: Context<'main'>, strategy: SolverStrategy) {
     if (strategy.tactic === 'qflra') return new ctx.Solver('QF_LRA')
     if (strategy.tactic === 'default') return new ctx.Solver('QF_NRA')
+    const cache_key = JSON.stringify(strategy)
     if (strategy.tactic === 'pre-nlsat') {
-      const cache_key = JSON.stringify(strategy)
       let tactic = this.tactics.get(cache_key)
       if (tactic === undefined) {
         const inner = strategy.params === undefined || Object.keys(strategy.params).length === 0
@@ -1214,10 +1746,10 @@ export class WrappedSolver {
       }
       return tactic.solver()
     }
-    let tactic = this.tactics.get(strategy.tactic)
+    let tactic = this.tactics.get(cache_key)
     if (tactic === undefined) {
       tactic = new ctx.Tactic(strategy.tactic)
-      this.tactics.set(strategy.tactic, tactic)
+      this.tactics.set(cache_key, tactic)
     }
     const solver = tactic.solver()
     if (strategy.tactic === 'qfnra-nlsat') {
@@ -1233,11 +1765,25 @@ export class WrappedSolver {
 
     const pending = (async () => {
       const old = this.z3_interface
-      const fresh = await this.init()
-      this.z3_interface = fresh
-      this.context = undefined
-      if (fresh !== undefined && fresh !== old) {
-        terminate_z3_threads(old)
+      let fresh: Z3Interface | undefined
+      try {
+        fresh = await this.init()
+      } finally {
+        this.z3_interface = fresh
+        this.context = undefined
+        this.tactics.clear()
+        if (fresh !== old) {
+          this.generation++
+          this.calls_in_flight = 0
+          if (old !== undefined && !this.failed.has(old)) {
+            // Also retire the old pool on a failed reload. After the threads
+            // stop, release Z3's pending promise and ten-minute keep-alives.
+            this.failed.add(old)
+            disable_z3_instance(old)
+            terminate_z3_threads(old)
+            z3_module(old)?.async_cancel?.()
+          }
+        }
       }
     })()
     this.reinitialize_in_flight = pending
@@ -1250,12 +1796,223 @@ export class WrappedSolver {
     }
   }
 
+  private track<T>(call: Promise<T>): Promise<T> {
+    const generation = this.generation
+    this.calls_in_flight++
+    const returned = () => {
+      if (generation === this.generation) {
+        this.calls_in_flight--
+      }
+    }
+    call.then(returned, returned)
+    return call
+  }
+
+  // A worker thread of Z3 that dies (stack overflow, out of memory) reports
+  // it only through its error event; the call it was running never returns.
+  // Emscripten's own handler rethrows the error as an uncaught page error.
+  private watch_workers(z3_interface: Z3Interface): void {
+    const threads = z3_module(z3_interface)?.PThread
+    if (threads === undefined) {
+      return
+    }
+    const watch = (worker: Z3Worker | undefined): void => {
+      if (worker === undefined || worker === null || this.watched.has(worker)) {
+        return
+      }
+      this.watched.add(worker)
+      worker.onerror = (event) => {
+        this.z3_failed(z3_interface, error_text(event))
+        // The failure is reported through the solve's result; in a browser
+        // this keeps it from also arriving as an uncaught page error.
+        try {
+          (event as { preventDefault?: () => void } | null | undefined)?.preventDefault?.()
+        } catch {
+          // not an event that can be cancelled
+        }
+      }
+    }
+    try {
+      for (const worker of [...(threads.runningWorkers ?? []), ...(threads.unusedWorkers ?? [])]) {
+        watch(worker)
+      }
+      const load = threads.loadWasmModuleToWorker
+      if (typeof load === 'function' && !this.watched.has(threads)) {
+        // Workers created later are watched as soon as their handlers are set.
+        this.watched.add(threads)
+        threads.loadWasmModuleToWorker = (worker) => {
+          const loading = load.call(threads, worker)
+          watch(worker)
+          return loading
+        }
+      }
+    } catch (error) {
+      console.error('Unable to watch the Z3 worker threads', error)
+    }
+  }
+
+  // Records that a Z3 instance can no longer be used, ends the solve that is
+  // waiting on it and loads a fresh instance. Returns the message to show.
+  private z3_failed(z3_interface: Z3Interface, detail: string): string {
+    const message = solver_failed_message(z3_failure_reason(detail) ?? `Z3 reported "${detail.length > 120 ? `${detail.slice(0, 120)}...` : detail}"`)
+    if (this.failed.has(z3_interface)) {
+      return message
+    }
+    this.failed.add(z3_interface)
+    console.error('Z3 stopped working:', detail)
+    if (z3_interface === this.z3_interface) {
+      this.stop_solve?.({ kind: 'failed', message })
+      // Its threads are of no use now. Stopping them and rejecting the call
+      // they were running frees whatever else was waiting for it.
+      terminate_z3_threads(z3_interface)
+      try {
+        z3_module(z3_interface)?.async_cancel?.(new Error(message))
+      } catch (error) {
+        console.error('Unable to end the pending Z3 call', error)
+      }
+    }
+    // Nothing may call into it again, not even to free an object.
+    disable_z3_instance(z3_interface)
+    if (z3_interface === this.z3_interface) {
+      void this.reinitialize().catch((error) => {
+        console.error('Z3 reinitialization failed after a Z3 failure', error)
+      })
+    }
+    return message
+  }
+
+  // The Z3 instance for a new solve. Waits for a reload that is in flight (a
+  // solve on the old instance would never return once its threads are
+  // stopped), and replaces an instance that has failed or that is still busy
+  // with a call that was given up.
+  private async usable_instance(): Promise<Z3Interface | undefined> {
+    while (this.reinitialize_in_flight !== undefined || this.settling !== undefined) {
+      await (this.reinitialize_in_flight ?? this.settling)?.catch(() => {})
+    }
+    let z3_interface = this.z3_interface
+    if (z3_interface !== undefined && this.calls_in_flight > 0 && !this.failed.has(z3_interface)) {
+      // An evaluation is still running: stop it. (The ones waiting for their
+      // turn answer 'unavailable' at once now that a solve has started.)
+      if (this.context !== undefined) {
+        interrupt_z3(this.context)
+      }
+      const until = performance.now() + ABANDON_AFTER_INTERRUPT_MS
+      while (this.calls_in_flight > 0 && performance.now() < until) {
+        await sleep(10)
+      }
+    }
+    if (z3_interface !== undefined && (this.failed.has(z3_interface) || this.calls_in_flight > 0)) {
+      await this.reinitialize().catch((error) => {
+        console.error('Z3 reinitialization failed', error)
+      })
+      z3_interface = this.z3_interface
+      if (z3_interface !== undefined && this.failed.has(z3_interface)) {
+        return undefined
+      }
+    }
+    return z3_interface
+  }
+
+  // After a solve has answered at the time limit without waiting for Z3:
+  // replaces the instance if the call has still not returned `wait_ms` later.
+  private abandon_if_stuck(z3_interface: Z3Interface, call: Promise<unknown>, wait_ms: number): void {
+    const settling: Promise<void> = (async () => {
+      const returned = await Promise.race([call.then(() => true), sleep(wait_ms).then(() => false)])
+      if (!returned && z3_interface === this.z3_interface) {
+        console.error('Z3 did not stop at the time limit; loading a fresh instance')
+        await this.reinitialize().catch((error) => {
+          console.error('Z3 reinitialization failed after the time limit', error)
+        })
+      }
+    })().finally(() => {
+      if (this.settling === settling) {
+        this.settling = undefined
+      }
+    })
+    this.settling = settling
+  }
+
+  // The `evaluate` of a SAT result. The model lives in the Z3 instance that
+  // found it, so it cannot be evaluated once that instance is replaced.
+  private evaluator(
+    z3_interface: Z3Interface,
+    ctx: Context<'main'>,
+    model: Model<'main'>,
+    state_values?: ReadonlyMap<number, Arith<'main'>>,
+  ) {
+    return (tt: TruthTable, c_or_re: ConstraintOrRealExpr, options?: { limit_ms?: number, keep_unevaluated?: boolean }): Promise<FancyEvaluatorOutput> => {
+      const limit_ms = options?.limit_ms ?? EVALUATE_LIMIT_MS
+      const asked_at_solve = this.solves_started
+      // The model is gone with its Z3 instance.
+      const gone = (): boolean => this.z3_interface !== z3_interface || this.context !== ctx || this.failed.has(z3_interface)
+      // A solve has the solver now, or has started since this was asked for.
+      // Its Z3 calls must not be mixed with (or interrupted by) an evaluation.
+      const superseded = (): boolean => this.solves_running > 0 || this.solves_started !== asked_at_solve
+      const run = async (): Promise<FancyEvaluatorOutput> => {
+        if (gone() || superseded()) {
+          return not_evaluated('unavailable', limit_ms)
+        }
+        if (this.calls_in_flight > 0) {
+          // Z3 is still busy with a call that an earlier evaluation stopped
+          // waiting for. Interrupt it again and wait for it; the instance and
+          // this model are still good.
+          interrupt_z3(ctx)
+          const until = performance.now() + limit_ms
+          while (this.calls_in_flight > 0 && performance.now() < until && !gone() && !superseded()) {
+            await sleep(10)
+          }
+          if (gone() || superseded()) {
+            return not_evaluated('unavailable', limit_ms)
+          } else if (this.calls_in_flight > 0) {
+            return not_evaluated('timeout', limit_ms)
+          }
+        }
+        // Stop waiting if the interrupt at the limit does not bring Z3 back.
+        let give_up: ReturnType<typeof setTimeout> | undefined
+        const gave_up = new Promise<never>((_, reject) => {
+          give_up = setTimeout(() => reject(new Z3Interrupted()), limit_ms + LIMIT_SETTLE_MS)
+        })
+        gave_up.catch(() => {})
+        const guard: Z3CallGuard = (call) => {
+          if (superseded()) {
+            throw new Z3Interrupted()
+          }
+          this.watch_workers(z3_interface)
+          return Promise.race([this.track(call()), gave_up])
+        }
+        try {
+          return await fancy_evaluate_constraint_or_real_expr(ctx, model, tt, c_or_re, state_values, { limit_ms, guard, keep_unevaluated: options?.keep_unevaluated })
+        } catch (error) {
+          if (this.failed.has(z3_interface) || this.z3_interface !== z3_interface) {
+            return not_evaluated('unavailable', limit_ms)
+          }
+          throw error
+        } finally {
+          clearTimeout(give_up)
+        }
+      }
+      const result = this.evaluations.then(run)
+      this.evaluations = result.then(() => {}, () => {})
+      return result
+    }
+  }
+
   /**
    * `attempts` are tried first, each for its own short time, and the first
    * SAT or UNSAT answer is returned; then `smtlib_string` gets the rest of
-   * `timeout_ms`. The time limit covers the whole solve, because the page
-   * cancels a solve when it runs out. The attempts together use at most
-   * PORTFOLIO_SHARE of it: their times are scaled down for a short limit.
+   * `timeout_ms`. The attempts whose times are scaled use at most
+   * PORTFOLIO_SHARE of the limit between them.
+   *
+   * The solve ends itself, whatever Z3 does:
+   * - when the time limit runs out, with { status: 'unknown', reason:
+   *   'timeout' } within about half a second: Z3 is interrupted, and if it
+   *   has not returned a second later that instance is replaced;
+   * - when Z3 itself fails (a worker thread dies, memory is corrupted), with
+   *   { status: 'exception' } and a message that starts with
+   *   SOLVER_FAILED_PREFIX; a fresh instance is loaded. If that happened in a
+   *   short attempt, `smtlib_string` is still tried on the fresh instance;
+   * - when the caller aborts, with { status: 'cancelled' }.
+   * Working out the model's exact values after SAT counts against the limit.
    */
   async solve(
     smtlib_string: string,
@@ -1264,162 +2021,390 @@ export class WrappedSolver {
     cancel_fallback?: () => Promise<undefined>,
     attempts: readonly SolverAttempt[] = [],
     fallback_lift: ModelLift = { kind: 'direct' },
+    options: SolveOptions = {},
   ): Promise<WrappedSolverResult> {
+    // Set by on_cancel so that on_slow_cancel never loads a second Z3 instance.
+    let cancel_reinitialization: Promise<void> | undefined
+
+    // From here on evaluations of earlier models stand back (see evaluator).
+    this.solves_started++
+    this.solves_running++
+
+    const started = options.started ?? performance.now()
+    const time_left = (): number => timeout_ms - (performance.now() - started)
+    // Set when Z3 answered SAT but the model's values were not ready in time.
+    let found_sat = false
+    const timed_out = (): WrappedSolverResult =>
+      found_sat ? { status: 'unknown', reason: 'timeout', found_sat: true } : { status: 'unknown', reason: 'timeout' }
+    // Lifts that have already proved too slow in this solve.
+    const slow_lifts = new Set<ModelLift>()
+    // Set when a model failed options.check_model. Something in the plan is
+    // then known to be wrong, so no other input but the classic one is
+    // trusted either (an UNSAT answer cannot be checked): the classic input
+    // decides.
+    let plan_distrusted = false
+
+    // Runs `steps` and then the fallback input on one Z3 instance. 'retry'
+    // means that instance failed during a short attempt.
+    const run_on = async (z3_interface: Z3Interface, steps: readonly SolverAttempt[], may_retry: boolean, abort_signal?: AbortSignal): Promise<WrappedSolverResult | 'retry'> => {
+      const ctx = this.get_context(z3_interface)
+
+      let stop: (reason: StopReason) => void = () => {}
+      const stopped = new Promise<never>((_, reject) => {
+        stop = (reason) => reject(new SolveStopped(reason))
+      })
+      stopped.catch(() => {})
+      this.stop_solve = stop
+
+      // Every asynchronous Z3 call of this solve goes through `guard`, so
+      // that the solve can stop waiting for a call that will not return.
+      let call_in_flight: Promise<void> | undefined
+      const guard: Z3CallGuard = (call) => {
+        if (time_left() <= -LIMIT_GRACE_MS) {
+          throw new SolveStopped({ kind: 'timeout' })
+        }
+        this.watch_workers(z3_interface)
+        const running = this.track(call())
+        const returned: Promise<void> = running.then(() => {}, () => {}).then(() => {
+          if (call_in_flight === returned) {
+            call_in_flight = undefined
+          }
+        })
+        call_in_flight = returned
+        return Promise.race([running, stopped])
+      }
+
+      const on_abort = () => {
+        interrupt_z3(ctx)
+      }
+      abort_signal?.addEventListener('abort', on_abort)
+
+      // The time limit: interrupt Z3, and answer without it if it does not
+      // return. Z3's own timeout normally answers first.
+      let settle_timer: ReturnType<typeof setTimeout> | undefined
+      const limit_timer = setTimeout(() => {
+        interrupt_z3(ctx)
+        settle_timer = setTimeout(() => {
+          const call = call_in_flight
+          interrupt_z3(ctx)
+          stop({ kind: 'timeout' })
+          if (call !== undefined) {
+            this.abandon_if_stuck(z3_interface, call, ABANDON_AFTER_INTERRUPT_MS - LIMIT_SETTLE_MS)
+          }
+        }, LIMIT_SETTLE_MS)
+      }, Math.max(0, time_left()) + LIMIT_GRACE_MS)
+
+      // One attempt: a fresh solver for this input and strategy. A short
+      // attempt is also interrupted if Z3 overruns its time limit, which
+      // the smt strategy can do by seconds. `last` is set when no other
+      // input follows; `checked` when the model must pass options.check_model.
+      const attempt = async (
+        input: string,
+        strategy: SolverStrategy,
+        ms: number,
+        backstop: boolean,
+        lift: ModelLift,
+        accept: AttemptAccept,
+        last: boolean,
+        checked: boolean,
+      ): Promise<WrappedSolverResult> => {
+        const bytes = solver_input_bytes(input)
+        if (bytes > MAX_SOLVER_INPUT_BYTES) {
+          throw new SolverInputTooLarge(bytes)
+        }
+        // Even solver construction and option setting can trap after a
+        // previous WASM failure. Never try another tactic on a dead heap.
+        const solver = (() => {
+          try {
+            return this.make_solver(ctx, strategy)
+          } catch (error) {
+            if (z3_failure_reason(error) !== undefined) {
+              throw new SolveStopped({ kind: 'failed', message: this.z3_failed(z3_interface, error_text(error)) })
+            }
+            throw error
+          }
+        })()
+        // The model holds its own reference, so the solver can be freed as
+        // soon as this attempt is over, unless Z3 may still be using it.
+        let check_returned = true
+        // Set when this attempt ended while its check was still running.
+        let release_when_returned = false
+        const release_solver = () => {
+          // No call into an instance that has failed returns for certain.
+          if (this.failed.has(z3_interface)) {
+            return
+          }
+          try {
+            solver.release()
+          } catch (error) {
+            if (z3_failure_reason(error) !== undefined) {
+              throw new SolveStopped({ kind: 'failed', message: this.z3_failed(z3_interface, error_text(error)) })
+            }
+            console.error('Unable to release the Z3 solver', error)
+          }
+        }
+        try {
+          solver.set('timeout', ms)
+          solver.fromString(input)
+        } catch (e: unknown) {
+          if (z3_failure_reason(e) !== undefined) {
+            // Z3 aborted on this thread (out of memory or stack while reading
+            // the input). The solver is not released: see release_solver.
+            throw new SolveStopped({ kind: 'failed', message: this.z3_failed(z3_interface, error_text(e)) })
+          }
+          release_solver()
+          console.error('smtlib_lines:\n', input.length > 10_000 ? `${input.slice(0, 10_000)}... (${input.length} characters)` : input)
+          throw e
+        }
+
+        const overrun = backstop ? setTimeout(() => interrupt_z3(ctx), ms + BACKSTOP_MS) : undefined
+        let model_timer: ReturnType<typeof setTimeout> | undefined
+        let reading_model = false
+        try {
+          const result = await guard(() => {
+            check_returned = false
+            return solver.check().finally(() => {
+              check_returned = true
+              // Not on an instance that was replaced meanwhile: its threads
+              // were stopped, possibly in the middle of this very call.
+              if (release_when_returned && this.z3_interface === z3_interface) {
+                release_solver()
+              }
+            })
+          })
+          clearTimeout(overrun)
+          if (result === 'sat') {
+            if (accept === 'unsat-only') return { status: 'unknown' }
+            const model = solver.model()
+            // Working out the exact values counts against the time limit. An
+            // attempt that is not the last may use only part of what is left,
+            // so that a slow one leaves time for the other inputs.
+            reading_model = true
+            if (!last) {
+              model_timer = setTimeout(() => interrupt_z3(ctx), Math.max(1, time_left() * MODEL_SHARE))
+            }
+            // An interrupt that arrived as the check ended (the backstop
+            // above) would make the synchronous `model.eval` calls fail.
+            await clear_pending_interrupt(ctx, guard)
+            let state_assignments: Record<number, ModelAssignmentOutput>
+            let state_values: Map<number, Arith<'main'>> | undefined
+            if (lift.kind === 'reduced') {
+              const lifted = await lift_reduced_model(ctx, model, lift, guard)
+              state_assignments = lifted.state_assignments
+              state_values = lifted.state_values
+            } else {
+              state_assignments = await model_to_assignments(ctx, model, guard)
+            }
+            clearTimeout(model_timer)
+            reading_model = false
+            if (checked && options.check_model !== undefined) {
+              const variable = (id: string): ModelAssignmentOutput | undefined => {
+                try {
+                  return parse_to_assignment(parse_s(model.eval(ctx.Const(real_variable_id(id), ctx.Real.sort()), true).sexpr()))
+                } catch {
+                  return undefined
+                }
+              }
+              if (options.check_model(state_assignments, variable) === false) {
+                // Never shown as SAT: the next input decides.
+                console.error('Discarding a model that does not satisfy the constraints. Solver strategy:', strategy, 'input:\n', input.length > 10_000 ? `${input.slice(0, 10_000)}...` : input)
+                return { status: 'unknown', reason: MODEL_CHECK_FAILED }
+              }
+            }
+            return { status: 'sat', evaluate: this.evaluator(z3_interface, ctx, model, state_values), state_assignments, variable_assignments: {} }
+          } else if (result === 'unsat') {
+            if (accept === 'sat-only') return { status: 'unknown' }
+            return { status: 'unsat' }
+          } else if (result === 'unknown') {
+            let reason: string | undefined
+            try {
+              reason = solver.reasonUnknown()
+            } catch (error) {
+              if (z3_failure_reason(error) !== undefined) throw error
+              reason = undefined
+            }
+            return reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason }
+          } else {
+            return { status: result }
+          }
+        } catch (e: unknown) {
+          if (e instanceof SolveStopped) {
+            if (reading_model && e.reason.kind === 'timeout') found_sat = true
+            throw e
+          }
+          if (e instanceof Z3Interrupted || (reading_model && z3_failure_reason(e) === undefined && is_interruption(ctx, e))) {
+            // The model's values were not ready in time: the time limit, a
+            // cancel, or this attempt's share of the time ended the work.
+            found_sat = true
+            if (!last) slow_lifts.add(lift)
+            return { status: 'unknown', reason: 'timeout' }
+          }
+          const message = error_text(e)
+          if (z3_failure_reason(e) !== undefined) {
+            // Z3 itself died (typically it ran out of memory on a very hard
+            // problem). That instance cannot be used again, so a fresh one is
+            // loaded; otherwise every later solve would fail until a page reload.
+            throw new SolveStopped({ kind: 'failed', message: this.z3_failed(z3_interface, message) })
+          }
+          return { status: 'exception', message }
+        } finally {
+          clearTimeout(overrun)
+          clearTimeout(model_timer)
+          if (check_returned) {
+            release_solver()
+          } else {
+            release_when_returned = true
+          }
+        }
+      }
+
+      const planned = steps.reduce((total, step) => total + (step.full_budget || step.remaining_share !== undefined ? 0 : step.ms), 0)
+      const scale = planned === 0 ? 1 : Math.min(1, PORTFOLIO_SHARE * timeout_ms / planned)
+      // Time the scaled attempts have used, to hold them to their share. This
+      // includes the time an attempt spent working out the values of a model
+      // it found (at most MODEL_SHARE of the time then left): after one slow
+      // model the remaining short attempts are skipped and the next input
+      // with a full budget, in the end the classic one, gets the time.
+      let scaled_used_ms = 0
+      let in_fallback = false
+      try {
+        for (const step of steps) {
+          if (plan_distrusted) break
+          if (abort_signal?.aborted) return { status: 'cancelled' }
+          const remaining = time_left()
+          if (remaining <= 0) return timed_out()
+          if (step.lift !== undefined && slow_lifts.has(step.lift)) continue
+          const scaled = !step.full_budget && step.remaining_share === undefined
+          // An attempt costs a tenth of a second or more however short its
+          // own limit is, so the nominal times alone do not keep the share.
+          if (scaled && scaled_used_ms >= PORTFOLIO_SHARE * timeout_ms) continue
+          const slice_ms = step.full_budget
+            ? Math.max(1, Math.round(remaining))
+            : step.remaining_share !== undefined
+              ? Math.min(Math.max(1, Math.round(remaining * step.remaining_share)), step.ms)
+              : Math.min(Math.max(1, Math.round(remaining)), Math.max(MIN_ATTEMPT_MS, Math.round(step.ms * scale)))
+          let result: WrappedSolverResult
+          const step_started = performance.now()
+          try {
+            if (step.unsat_branches !== undefined && step.unsat_branches.length > 0) {
+              const group_started = performance.now()
+              result = { status: 'unsat' }
+              for (let bi = 0; bi < step.unsat_branches.length; bi++) {
+                if (abort_signal?.aborted) return { status: 'cancelled' }
+                const left_ms = slice_ms - (performance.now() - group_started)
+                if (left_ms <= 0) {
+                  result = { status: 'unknown', reason: 'timeout' }
+                  break
+                }
+                const branch_ms = Math.max(1, Math.floor(left_ms / (step.unsat_branches.length - bi)))
+                const br = await attempt(step.unsat_branches[bi], step.strategy, branch_ms, true, { kind: 'direct' }, 'unsat-only', false, false)
+                if (br.status !== 'unsat') {
+                  result = br
+                  break
+                }
+              }
+            } else {
+              result = await attempt(step.smtlib, step.strategy, slice_ms, !step.full_budget, step.lift ?? { kind: 'direct' }, step.accept ?? 'both', false, true)
+            }
+          } catch (error) {
+            if (error instanceof SolveStopped) throw error
+            // An alternative input that Z3 cannot read, or that is too large
+            // for it, is skipped.
+            console.error('Skipping a solver attempt', error)
+            continue
+          } finally {
+            if (scaled) scaled_used_ms += performance.now() - step_started
+          }
+          if (result.status === 'sat' || result.status === 'unsat') return result
+          if (result.status === 'unknown' && result.reason === MODEL_CHECK_FAILED) plan_distrusted = true
+        }
+
+        // The fallback input gets the rest of the time. When it is not the
+        // classic input, the classic input follows if its model fails the
+        // check or Z3 cannot take it; and the classic input alone is used
+        // once a model has failed the check.
+        in_fallback = true
+        const fallbacks: [string, ModelLift, boolean][] = options.classic_input === undefined
+          ? [[smtlib_string, fallback_lift, false]]
+          : plan_distrusted
+            ? [[options.classic_input, { kind: 'direct' }, false]]
+            : [[smtlib_string, fallback_lift, true], [options.classic_input, { kind: 'direct' }, false]]
+        let result: WrappedSolverResult = timed_out()
+        for (const [input, lift, checked] of fallbacks) {
+          if (abort_signal?.aborted) return { status: 'cancelled' }
+          const remaining = time_left()
+          if (remaining <= 0) return timed_out()
+          try {
+            result = await attempt(input, { tactic: 'default' }, Math.max(1, Math.round(remaining)), false, lift, 'both', true, checked)
+          } catch (error) {
+            if (error instanceof SolveStopped) throw error
+            result = { status: 'exception', message: error_text(error) }
+          }
+          if (result.status !== 'exception' && !(result.status === 'unknown' && result.reason === MODEL_CHECK_FAILED)) break
+        }
+        if (abort_signal?.aborted) return { status: 'cancelled' }
+        // 'unknown' at (or within a moment of) the limit is the time limit,
+        // whether Z3's own timeout or the interrupt above ended the check.
+        if (result.status === 'unknown' && time_left() <= 250) return timed_out()
+        return result
+      } catch (error) {
+        if (!(error instanceof SolveStopped)) throw error
+        const reason = error.reason
+        if (abort_signal?.aborted || reason.kind === 'replaced') return { status: 'cancelled' }
+        if (reason.kind === 'timeout') return timed_out()
+        // Z3 failed. After a short attempt, the fallback input still gets
+        // its turn on the fresh instance.
+        return may_retry && !in_fallback && time_left() > 0 ? 'retry' : { status: 'exception', message: reason.message }
+      } finally {
+        clearTimeout(limit_timer)
+        clearTimeout(settle_timer)
+        abort_signal?.removeEventListener('abort', on_abort)
+        if (this.stop_solve === stop) {
+          this.stop_solve = undefined
+        }
+      }
+    }
+
     // On cancel, attempt interrupt.
     // If the interrupt succeeds within a certain timeout, resolve with a 'cancel' status.
     // If the interrupt does NOT succeed within the timeout, resolve anyway with a 'cancel' status.
     // Otherwise everything else should resolve normally.
-
-    // Set by on_cancel so that on_slow_cancel never loads a second Z3 instance.
-    let cancel_reinitialization: Promise<void> | undefined
-
     return await run_solve_cancel_logic<WrappedSolverResult>(
       async (abort_signal?: AbortSignal): Promise<WrappedSolverResult> => {  // on_run
-        if (this.z3_interface === undefined) {
-          return { status: 'cancelled' }
-        }
-
-        const used_ctx = this.get_context(this.z3_interface)
-        const on_abort = () => {
-          used_ctx.interrupt()
-        }
-        abort_signal?.addEventListener('abort', on_abort)
-
-        // One attempt: a fresh solver for this input and strategy. A short
-        // attempt is also interrupted if Z3 overruns its time limit, which
-        // the smt strategy can do by seconds.
-        const attempt = async (
-          input: string,
-          strategy: SolverStrategy,
-          ms: number,
-          backstop: boolean,
-          lift: ModelLift = { kind: 'direct' },
-          accept: AttemptAccept = 'both',
-        ): Promise<WrappedSolverResult> => {
-          const solver = this.make_solver(used_ctx, strategy)
-          // The model holds its own reference, so the solver can be freed as
-          // soon as this attempt is over.
-          const release_solver = () => {
-            try {
-              solver.release()
-            } catch (error) {
-              console.error('Unable to release the Z3 solver', error)
-            }
-          }
-          solver.set('timeout', ms)
-
-          try {
-            solver.fromString(input)
-          } catch (e: any) {
-            console.error('smtlib_lines:\n', input)
-            release_solver()
-            throw e
-          }
-
-          const overrun = backstop ? setTimeout(() => used_ctx.interrupt(), ms + BACKSTOP_MS) : undefined
-          try {
-            const result = await solver.check()
-            clearTimeout(overrun)
-            if (result === 'sat') {
-              if (accept === 'unsat-only') return { status: 'unknown' }
-              const model = solver.model()
-              if (lift.kind === 'reduced') {
-                const lifted = await lift_reduced_model(used_ctx, model, lift)
-                const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
-                  return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re, lifted.state_values)
-                }
-                return { status: 'sat', evaluate, state_assignments: lifted.state_assignments, variable_assignments: {} }
-              }
-              const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
-                return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re)
-              }
-              const state_assignments = await model_to_assignments(used_ctx, model)
-              return { status: 'sat', evaluate, state_assignments, variable_assignments: {} }
-            } else if (result === 'unsat') {
-              if (accept === 'sat-only') return { status: 'unknown' }
-              return { status: 'unsat' }
-            } else if (result === 'unknown') {
-              let reason: string | undefined
-              try {
-                reason = solver.reasonUnknown()
-              } catch {
-                reason = undefined
-              }
-              return reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason }
-            } else {
-              return { status: result }
-            }
-          } catch (e: any) {
-            const message = String(e?.message ?? e)
-            if (/abort|out of memory|\boom\b/i.test(message)) {
-              // Z3 itself died (typically it ran out of memory on a very hard
-              // problem). That instance cannot be used again, so load a fresh
-              // one; otherwise every later solve would fail until a page reload.
-              void this.reinitialize().catch((error) => {
-                console.error('Z3 reinitialization failed after a Z3 abort', error)
-              })
-            }
-            return { status: 'exception', message }
-          } finally {
-            clearTimeout(overrun)
-            release_solver()
-          }
-        }
-
-        const started = performance.now()
-        const planned = attempts.reduce((total, step) => total + (step.full_budget || step.remaining_share !== undefined ? 0 : step.ms), 0)
-        const scale = planned === 0 ? 1 : Math.min(1, PORTFOLIO_SHARE * timeout_ms / planned)
         try {
-          for (const step of attempts) {
+          let steps = attempts
+          for (let round = 0; ; round++) {
+            // Waiting for a reload also counts against the time limit.
+            let late_timer: ReturnType<typeof setTimeout> | undefined
+            const z3_interface = await Promise.race([
+              this.usable_instance(),
+              new Promise<'late'>((resolve) => {
+                late_timer = setTimeout(() => resolve('late'), Math.max(0, time_left()) + LIMIT_SETTLE_MS)
+              }),
+            ]).finally(() => clearTimeout(late_timer))
             if (abort_signal?.aborted) return { status: 'cancelled' }
-            const remaining = timeout_ms - (performance.now() - started)
-            if (remaining <= 0) return { status: 'unknown', reason: 'timeout' }
-            const slice_ms = step.full_budget
-              ? Math.max(1, Math.round(remaining))
-              : step.remaining_share !== undefined
-                ? Math.min(Math.max(1, Math.round(remaining * step.remaining_share)), step.ms)
-                : Math.min(Math.max(1, Math.round(remaining)), Math.max(1, Math.round(step.ms * scale)))
-            let result: WrappedSolverResult
-            try {
-              if (step.unsat_branches !== undefined && step.unsat_branches.length > 0) {
-                const group_started = performance.now()
-                result = { status: 'unsat' }
-                for (let bi = 0; bi < step.unsat_branches.length; bi++) {
-                  if (abort_signal?.aborted) return { status: 'cancelled' }
-                  const left_ms = slice_ms - (performance.now() - group_started)
-                  if (left_ms <= 0) {
-                    result = { status: 'unknown', reason: 'timeout' }
-                    break
-                  }
-                  const branch_ms = Math.max(1, Math.floor(left_ms / (step.unsat_branches.length - bi)))
-                  const br = await attempt(step.unsat_branches[bi], step.strategy, branch_ms, true, { kind: 'direct' }, 'unsat-only')
-                  if (br.status !== 'unsat') {
-                    result = br
-                    break
-                  }
-                }
-              } else {
-                result = await attempt(step.smtlib, step.strategy, slice_ms, !step.full_budget, step.lift ?? { kind: 'direct' }, step.accept ?? 'both')
-              }
-            } catch (error) {
-              // An alternative input that Z3 cannot read is skipped.
-              console.error('Skipping a solver attempt', error)
-              continue
+            if (z3_interface === 'late') return timed_out()
+            if (z3_interface === undefined) {
+              return { status: 'exception', message: 'Z3 is not loaded. Reload the page.' }
             }
-            if (result.status === 'sat' || result.status === 'unsat') return result
-            // Z3 has stopped working; the fallback attempt could not run either.
-            if (result.status === 'exception' && /abort|out of memory|\boom\b/i.test(result.message)) return result
+            const outcome = await run_on(z3_interface, steps, round === 0, abort_signal)
+            if (outcome !== 'retry') return outcome
+            steps = []
           }
-          if (abort_signal?.aborted) return { status: 'cancelled' }
-          return await attempt(smtlib_string, { tactic: 'default' }, Math.max(1, Math.round(timeout_ms - (performance.now() - started))), false, fallback_lift, 'both')
-        } finally {
-          abort_signal?.removeEventListener('abort', on_abort)
+        } catch (error) {
+          return { status: 'exception', message: error_text(error) }
         }
       },
       async () => {  // on_cancel
         // Reinitialize Z3 after any cancel - the context may be in a bad state after interrupt
+        const before = this.z3_interface
         cancel_reinitialization = this.reinitialize()
         await cancel_reinitialization
+        if (this.z3_interface !== before) {
+          // The old instance's threads are stopped now, so a call that the
+          // interrupt did not reach can never return: stop waiting for it.
+          this.stop_solve?.({ kind: 'replaced' })
+        }
         return { status: 'cancelled' }
       },
       async () => {  // on_slow_cancel
@@ -1434,6 +2419,8 @@ export class WrappedSolver {
       },
       4000,  // milliseconds of waiting for a clean interrupt before the slow cancel
       abort_signal,
-    )
+    ).finally(() => {
+      this.solves_running--
+    })
   }
 }

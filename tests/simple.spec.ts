@@ -15,8 +15,6 @@ const find_model = async (page: Page, with_result: 'sat' | 'unsat' | 'unknown' |
   const state_display = page.getByTestId(TestId.state_display_id)
   const result_timeout = timeout_ms ?? DEFAULT_TIMEOUT
   await page.getByTestId(TestId.find_model).click()
-  // Right after we click, we want to be searching!
-  await state_display.getByText(Constants.SEARCH).isVisible()
 
   if (with_result === 'sat') {
     await expect(state_display).toContainText(Constants.SAT, { timeout: result_timeout })
@@ -25,7 +23,8 @@ const find_model = async (page: Page, with_result: 'sat' | 'unsat' | 'unknown' |
   } else if (with_result === 'unknown') {
     await expect(state_display).toContainText(Constants.UNKNOWN, { timeout: result_timeout })
   } else if (with_result === 'cancelled') {
-    // expect(state_display).toContainText(Constants.CANCELLED)
+    // Callers cancel only after a search is actually in progress.
+    await expect(state_display).toContainText(Constants.SEARCH)
   } else {
     fallthrough('find_model', with_result)
   }
@@ -285,31 +284,13 @@ const LONGISH_SOLVE: string[] = [
   'Pr(D | A) = Pr(D | ~A)^3 + 1/4',
 ]
 const SUPER_LONG_SOLVE: string[] = LONGISH_SOLVE
-// A satisfiable problem that takes the solver around a second (the previous
-// disjoint-pair problem now solves in ~15 ms via clique decomposition).
-const SECONDS_SAT_SOLVE: string[] = [
-  'Pr(X & Y) = Pr(X) * Pr(Y)', 'Pr(X & Z) = Pr(X) * Pr(Z)', 'Pr(X & U) = Pr(X) * Pr(U)', 'Pr(X & V) = Pr(X) * Pr(V)',
-  'Pr(Y & Z) = Pr(Y) * Pr(Z)', 'Pr(Y & U) = Pr(Y) * Pr(U)', 'Pr(Y & V) = Pr(Y) * Pr(V)',
-  'Pr(Z & U) = Pr(Z) * Pr(U)', 'Pr(Z & V) = Pr(Z) * Pr(V)', 'Pr(U & V) = Pr(U) * Pr(V)',
-  'Pr(X & Y & Z) = Pr(X) * Pr(Y) * Pr(Z)', 'Pr(X & Y & U) = Pr(X) * Pr(Y) * Pr(U)', 'Pr(X & Y & V) = Pr(X) * Pr(Y) * Pr(V)',
-  'Pr(X & Z & U) = Pr(X) * Pr(Z) * Pr(U)', 'Pr(X & Z & V) = Pr(X) * Pr(Z) * Pr(V)', 'Pr(X & U & V) = Pr(X) * Pr(U) * Pr(V)',
-  'Pr(Y & Z & U) = Pr(Y) * Pr(Z) * Pr(U)', 'Pr(Y & Z & V) = Pr(Y) * Pr(Z) * Pr(V)', 'Pr(Y & U & V) = Pr(Y) * Pr(U) * Pr(V)',
-  'Pr(Z & U & V) = Pr(Z) * Pr(U) * Pr(V)',
-  'Pr(X & Y & Z & U) = Pr(X) * Pr(Y) * Pr(Z) * Pr(U)', 'Pr(X & Y & Z & V) = Pr(X) * Pr(Y) * Pr(Z) * Pr(V)',
-  'Pr(X & Y & U & V) = Pr(X) * Pr(Y) * Pr(U) * Pr(V)', 'Pr(X & Z & U & V) = Pr(X) * Pr(Z) * Pr(U) * Pr(V)',
-  'Pr(Y & Z & U & V) = Pr(Y) * Pr(Z) * Pr(U) * Pr(V)',
-  'Pr(X & Y & Z & U & V) != Pr(X) * Pr(Y) * Pr(Z) * Pr(U) * Pr(V)',
-]
-const SHORT_WAIT_MS = 50
-
 test('cancelling shows cancel message', async ({ page }) => {
   await to_load(page)
 
   const constraint_test_ids = TestId.generic_multi_input('constraints')
   await set_block_input(page, constraint_test_ids, LONGISH_SOLVE)
 
-  void find_model(page, 'cancelled').catch((e) => { throw e })
-  await page.waitForTimeout(SHORT_WAIT_MS)
+  await find_model(page, 'cancelled')
   await cancel_solve(page, 20 * 1000)
 })
 
@@ -378,7 +359,7 @@ const expect_multi_input_block_disabled = async (block: MultiInputBlockLocators,
   }
 
   for (const si of block.splits) {
-    await expect_disabled(si.close, disabled)
+    await expect_disabled(si.close, disabled || block.splits.length === 1)
     await expect_disabled(si.input, disabled)
     await expect_disabled(si.newline, disabled)
   }
@@ -391,8 +372,7 @@ test('disable all input elements during solve', async ({ page }) => {
   const constraint_input_array = LONGISH_SOLVE
   await set_block_input(page, constraint_test_ids, constraint_input_array)
 
-  void find_model(page, 'cancelled').catch((e) => { throw e })
-  await page.waitForTimeout(SHORT_WAIT_MS)
+  await find_model(page, 'cancelled')
 
   const constraint_block = get_multi_input_block(page, constraint_test_ids, 0, constraint_input_array.length)
   await expect_multi_input_block_disabled(constraint_block, true)
@@ -405,8 +385,7 @@ test('re-enable all input elements on cancel', async ({ page }) => {
   const constraint_input_array = LONGISH_SOLVE
   await set_block_input(page, constraint_test_ids, constraint_input_array)
 
-  void find_model(page, 'cancelled').catch((e) => { throw e })
-  await page.waitForTimeout(SHORT_WAIT_MS)
+  await find_model(page, 'cancelled')
   await cancel_solve(page, Constants.CANCEL_OVERRIDE_TIMEOUT_MS + 10 * 1000)  // Boooo!
 
   const constraint_block = get_multi_input_block(page, constraint_test_ids, 0, constraint_input_array.length)
@@ -433,8 +412,7 @@ test('cancel takes at most a few seconds on long solves', { tag: '@slow' }, asyn
   const constraint_input_array = SUPER_LONG_SOLVE
   await set_block_input(page, constraint_test_ids, constraint_input_array)
 
-  void find_model(page, 'cancelled').catch((e) => { throw e })
-  await page.waitForTimeout(SHORT_WAIT_MS)
+  await find_model(page, 'cancelled')
 
   await cancel_solve(page, Constants.CANCEL_OVERRIDE_TIMEOUT_MS + 2000)  // booooooo
 })
@@ -449,8 +427,7 @@ test('eval during 2nd solve says no model', async ({ page }) => {
 
   const constraint_input_array2 = LONGISH_SOLVE
   await set_block_input(page, constraint_test_ids, constraint_input_array2)
-  const second_solve = find_model(page, 'cancelled').catch((e) => { throw e })
-  await page.waitForTimeout(SHORT_WAIT_MS)
+  await find_model(page, 'cancelled')
 
   const eval_test_ids = TestId.generic_multi_input('eval')
   const eval_input_array = ['Pr(A)', 'Pr(B)']
@@ -460,7 +437,6 @@ test('eval during 2nd solve says no model', async ({ page }) => {
   await expect(eval_block.splits[0].output).toContainText(Constants.NO_MODEL)
 
   await cancel_solve(page)
-  await second_solve
 })
 
 test('eval after 1st solve after invalidation does NOT say no model', async ({ page }) => {
@@ -482,38 +458,22 @@ test('eval after 1st solve after invalidation does NOT say no model', async ({ p
   await expect(eval_block.splits[0].output).not.toContainText(Constants.NO_MODEL)
 })
 
-const set_timeout = async (page: Page, total_seconds: number): Promise<void> => {
-  const timeout_e = page.getByTestId(TestId.timeout.id)
-  const seconds_e = timeout_e.getByTestId(TestId.timeout.seconds)
-  await seconds_e.fill(total_seconds.toString())
-}
-
-test('eval during 2nd solve says no model then updates correctly with model', { tag: '@slow' }, async ({ page }) => {
-  test.setTimeout(2 * 1000 * 60)  // 2 minutes to account for solve.
+test('Evaluate clears its old result during a solve and updates after the next model', async ({ page }) => {
   await to_load(page)
-
-  const solve_timeout_s = 2 * 60
-  await set_timeout(page, solve_timeout_s)
-
-  const constraint_test_ids = TestId.generic_multi_input('constraints')
-  const constraint_input_array = ['Pr(A & B) = Pr(A) * Pr(B)']
-  await set_block_input(page, constraint_test_ids, constraint_input_array)
+  const rows = TestId.generic_multi_input('constraints')
+  const evalRows = TestId.generic_multi_input('eval')
+  await set_block_input(page, rows, ['Pr(A) = 1'])
   await find_model(page, 'sat')
-
-  const constraint_input_array2 = SECONDS_SAT_SOLVE
-  await set_block_input(page, constraint_test_ids, constraint_input_array2)
-  const second_solve = find_model(page, 'sat', solve_timeout_s * 1000)
-  // await find_model(page, 'sat', solve_timeout_s * 1000)
-  await page.waitForTimeout(SHORT_WAIT_MS)
-
-  const eval_test_ids = TestId.generic_multi_input('eval')
-  const eval_input_array = ['Pr(-A & -B)']
-  await set_block_input(page, eval_test_ids, eval_input_array)
-
-  const eval_block = get_multi_input_block(page, eval_test_ids, 0, 1)
-  await expect(eval_block.splits[0].output).toContainText(Constants.NO_MODEL)
-  await second_solve
-  await expect(eval_block.splits[0].output).not.toContainText(Constants.NO_MODEL)
+  await set_block_input(page, evalRows, ['Pr(A)'])
+  const cell = get_multi_input_block(page, evalRows, 0, 1).splits[0].output
+  await expect(cell).toHaveText('Pr(A)⟾1')
+  await set_block_input(page, rows, LONGISH_SOLVE)
+  await find_model(page, 'cancelled')
+  await expect(cell).toContainText(Constants.NO_MODEL)
+  await cancel_solve(page)
+  await set_block_input(page, rows, ['Pr(A) = 0'])
+  await find_model(page, 'sat')
+  await expect(cell).toHaveText('Pr(A)⟾0')
 })
 
 // Regressions from the December 2026 code review.

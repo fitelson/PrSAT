@@ -127,7 +127,36 @@ const is_zero = (a: Q): boolean => a.n === 0n
 // ---------- AST helpers ----------
 const lit = (value: bigint): RealExpr => ({ tag: 'literal', value: Number(value), source: value.toString() })
 const lit_num = (value: number): RealExpr => ({ tag: 'literal', value, ...(Number.isInteger(value) ? { source: value.toString() } : {}) })
-const is_lit = (e: RealExpr, v: number): boolean => e.tag === 'literal' && e.value === v
+// A literal's `value` is a double and can be rounded: 0.99999999999999999 has
+// the value 1, and a number below about 2.5e-324 has the value 0. `source`,
+// when present, holds the digits as typed (the parser keeps it whenever the
+// double does not print back as those digits). Every test of what a literal
+// IS goes through its exact value; `undefined` means "not known exactly", and
+// each caller then takes the cautious branch.
+const literal_exact = (l: { value: number, source?: string }): Q | undefined => {
+  const text = l.source ?? (Number.isFinite(l.value) ? l.value.toString() : undefined)
+  const m = text === undefined ? null : /^(\d+)(?:\.(\d+))?$/.exec(text.trim())
+  return m === null ? undefined : q(BigInt(m[1] + (m[2] ?? '')), 10n ** BigInt((m[2] ?? '').length))
+}
+/** The literal is exactly the integer `v`. */
+const is_lit = (e: RealExpr, v: number): boolean => {
+  if (e.tag !== 'literal') return false
+  const exact = literal_exact(e)
+  return exact !== undefined && exact.d === 1n && exact.n === BigInt(v)
+}
+/** The literal is known to be greater than zero. */
+const lit_positive = (e: { value: number, source?: string }): boolean => {
+  const exact = literal_exact(e)
+  return exact !== undefined && exact.n > 0n
+}
+/** The exponent as an exact integer, or NaN. */
+const integer_exponent = (e: RealExpr): number => {
+  const inner = e.tag === 'negative' ? e.expr : e
+  if (inner.tag !== 'literal') return NaN
+  const exact = literal_exact(inner)
+  if (exact === undefined || exact.d !== 1n || exact.n > BigInt(Number.MAX_SAFE_INTEGER)) return NaN
+  return e.tag === 'negative' ? -Number(exact.n) : Number(exact.n)
+}
 
 const coefficient = (c: Q): RealExpr => {
   const size = q(c.n < 0n ? -c.n : c.n, c.d)
@@ -135,6 +164,16 @@ const coefficient = (c: Q): RealExpr => {
   return c.n < 0n ? { tag: 'negative', expr: positive } : positive
 }
 const sum = (terms: RealExpr[]): RealExpr => terms.length === 0 ? lit(0n) : terms.reduce((left, right) => ({ tag: 'plus', left, right }))
+/**
+ * A non-empty sum as a balanced tree. A table of 12 letters has sums of 4095
+ * terms; as a left-nested chain each later pass would recurse that deep and
+ * could run out of stack, losing the reduction.
+ */
+const balanced_sum = (terms: RealExpr[], from = 0, to = terms.length): RealExpr => {
+  if (to - from === 1) return terms[from]
+  const middle = (from + to) >> 1
+  return { tag: 'plus', left: balanced_sum(terms, from, middle), right: balanced_sum(terms, middle, to) }
+}
 const product = (factors: RealExpr[]): RealExpr => factors.length === 0 ? lit(1n) : factors.reduce((left, right) => ({ tag: 'multiply', left, right }))
 const times = (e: RealExpr, factors: RealExpr[]): RealExpr => factors.length === 0 ? e : product([e, ...factors])
 
@@ -171,100 +210,188 @@ const nonnegative_expr = (e: RealExpr, is_nonneg_var: (id: string) => boolean = 
   }
 }
 
-/** True when the expression is guaranteed strictly positive in every model of the current reduction. */
-const strictly_positive_expr = (e: RealExpr, positive_vars: ReadonlySet<string>): boolean => {
+// 2: strictly positive in every model of the current reduction; 1: never
+// negative; 0: not known. One pass over the expression (testing each side of
+// every sum separately is quadratic in the length of a sum).
+const sign_class = (e: RealExpr, positive_vars: ReadonlySet<string>): 0 | 1 | 2 => {
+  const both = (a: RealExpr, b: RealExpr): 0 | 1 | 2 => {
+    const l = sign_class(a, positive_vars)
+    if (l === 0) return 0
+    const r = sign_class(b, positive_vars)
+    return r === 0 ? 0 : l === 2 && r === 2 ? 2 : 1
+  }
   switch (e.tag) {
-    case 'literal': return e.value > 0
-    case 'variable': return positive_vars.has(e.id)
+    case 'literal': return lit_positive(e) ? 2 : e.value >= 0 ? 1 : 0
+    case 'variable': return positive_vars.has(e.id) ? 2 : e.id.startsWith('@b_') ? 1 : 0
+    case 'state_variable_sum': return 1
     case 'plus': {
-      const lp = strictly_positive_expr(e.left, positive_vars)
-      const rp = strictly_positive_expr(e.right, positive_vars)
-      const ln = nonnegative_expr(e.left, id => id.startsWith('@b_'))
-      const rn = nonnegative_expr(e.right, id => id.startsWith('@b_'))
-      return (lp && rn) || (rp && ln)
+      const l = sign_class(e.left, positive_vars)
+      if (l === 0) return 0
+      const r = sign_class(e.right, positive_vars)
+      return r === 0 ? 0 : l === 2 || r === 2 ? 2 : 1
     }
-    case 'multiply': return strictly_positive_expr(e.left, positive_vars) && strictly_positive_expr(e.right, positive_vars)
-    case 'divide': return strictly_positive_expr(e.numerator, positive_vars) && strictly_positive_expr(e.denominator, positive_vars)
-    case 'power': return strictly_positive_expr(e.base, positive_vars)
+    case 'multiply': return both(e.left, e.right)
+    case 'divide': return both(e.numerator, e.denominator)
+    case 'power': return sign_class(e.base, positive_vars)
+    default: return 0
+  }
+}
+
+/** True when the expression is guaranteed strictly positive in every model of the current reduction. */
+const strictly_positive_expr = (e: RealExpr, positive_vars: ReadonlySet<string>): boolean => sign_class(e, positive_vars) === 2
+
+/**
+ * The two expressions are the same expression. It stops at the first
+ * difference, so it is cheap on the usual case of two unlike operands (turning
+ * both into text at every node is quadratic along a chain of subtractions).
+ */
+const same_expr = (a: RealExpr, b: RealExpr): boolean => {
+  if (a === b) return true
+  if (a.tag !== b.tag) return false
+  switch (a.tag) {
+    case 'literal': return b.tag === 'literal' && a.source === b.source && a.value === b.value
+    case 'variable': return b.tag === 'variable' && a.id === b.id
+    case 'negative': return b.tag === 'negative' && same_expr(a.expr, b.expr)
+    case 'plus': case 'minus': case 'multiply':
+      return (b.tag === 'plus' || b.tag === 'minus' || b.tag === 'multiply') && same_expr(a.left, b.left) && same_expr(a.right, b.right)
+    case 'divide': return b.tag === 'divide' && same_expr(a.numerator, b.numerator) && same_expr(a.denominator, b.denominator)
+    case 'power': return b.tag === 'power' && same_expr(a.base, b.base) && same_expr(a.exponent, b.exponent)
     default: return false
   }
 }
 
 // ---------- clearing fractions ----------
-type Fraction = { n: RealExpr, d: RealExpr[] }
+// Clearing can enlarge a comparison without bound: each level of a nested
+// fraction multiplies its size by about 1.6, and a sum of k ratios becomes a
+// product of k denominators, which Z3 multiplies out. So the work is budgeted.
+// A comparison whose cleared form would pass either limit is left as written,
+// which is just as exact (the division guards are separate conjuncts); the
+// usual input, which keeps the divisions, then decides.
+const MAX_CLEARED_NODES = 50_000
+const MAX_CLEARED_MONOMIALS = 1_000_000
+
+// `nodes` is the size of the expression; `monos` and `deg` bound the number of
+// terms and the degree of the polynomial it multiplies out to.
+type Sized = { nodes: number, monos: number, deg: number }
+// A denominator factor; its key is computed once.
+type Factor = Sized & { e: RealExpr, key: string }
+type Fraction = Sized & { n: RealExpr, d: Factor[] }
 const expr_key = (e: RealExpr): string => JSON.stringify(e)
-const without = (all: RealExpr[], remove: RealExpr[]): RealExpr[] => {
-  const rest = [...all]
-  for (const r of remove) {
-    const i = rest.findIndex(x => expr_key(x) === expr_key(r))
-    if (i >= 0) rest.splice(i, 1)
+const factor_exprs = (fs: Factor[]): RealExpr[] => fs.map(f => f.e)
+/** The size of `x` multiplied by every factor in `fs`. */
+const times_size = (x: Sized, fs: Factor[]): Sized => {
+  let { nodes, monos, deg } = x
+  for (const f of fs) { nodes += f.nodes + 1; monos *= f.monos; deg += f.deg }
+  return { nodes, monos, deg }
+}
+const key_counts = (fs: Factor[]): Map<string, number> => {
+  const counts = new Map<string, number>()
+  for (const f of fs) counts.set(f.key, (counts.get(f.key) ?? 0) + 1)
+  return counts
+}
+const without = (all: Factor[], remove: Factor[]): Factor[] => {
+  if (remove.length === 0) return all
+  const drop = key_counts(remove), rest: Factor[] = []
+  for (const x of all) {
+    const left = drop.get(x.key) ?? 0
+    if (left > 0) drop.set(x.key, left - 1)
+    else rest.push(x)
   }
   return rest
 }
-const common = (a: RealExpr[], b: RealExpr[]): RealExpr[] => {
-  const rest = [...b], shared: RealExpr[] = []
+const common = (a: Factor[], b: Factor[]): Factor[] => {
+  if (a.length === 0 || b.length === 0) return []
+  const available = key_counts(b), shared: Factor[] = []
   for (const x of a) {
-    const i = rest.findIndex(y => expr_key(y) === expr_key(x))
-    if (i >= 0) { shared.push(x); rest.splice(i, 1) }
+    const left = available.get(x.key) ?? 0
+    if (left > 0) { shared.push(x); available.set(x.key, left - 1) }
   }
   return shared
 }
+/** The number of monomials of degree <= deg in n_vars unknowns (capped). */
+const monomial_count = (n_vars: number, deg: number): number => {
+  let count = 1
+  for (let i = 1, steps = Math.min(n_vars, deg); i <= steps && count <= 1e15; i++) count = count * (n_vars + deg - i + 1) / i
+  return count
+}
 const MAX_CLEARED_POWER = 8
+/** The expression as one fraction, or undefined when it has no such form within the size budget. */
 const to_fraction = (e: RealExpr): Fraction | undefined => {
+  const within = (f: Fraction): Fraction | undefined => f.nodes > MAX_CLEARED_NODES ? undefined : f
   switch (e.tag) {
-    case 'literal': case 'variable': case 'state_variable_sum': return { n: e, d: [] }
+    case 'literal': return { n: e, d: [], nodes: 1, monos: 1, deg: 0 }
+    case 'variable': return { n: e, d: [], nodes: 1, monos: 1, deg: 1 }
+    case 'state_variable_sum': return { n: e, d: [], nodes: 1, monos: Math.max(1, e.indices.length), deg: 1 }
     case 'negative': {
       const a = to_fraction(e.expr)
-      return a && { n: { tag: 'negative', expr: a.n }, d: a.d }
+      return a && within({ ...a, n: { tag: 'negative', expr: a.n }, nodes: a.nodes + 1 })
     }
     case 'plus': case 'minus': {
       const a = to_fraction(e.left), b = to_fraction(e.right)
       if (!a || !b) return undefined
       const shared = common(a.d, b.d), da = without(a.d, shared), db = without(b.d, shared)
-      return { n: { tag: e.tag, left: times(a.n, db), right: times(b.n, da) }, d: [...shared, ...da, ...db] }
+      const l = times_size(a, db), r = times_size(b, da)
+      const size = { nodes: l.nodes + r.nodes + 1, monos: l.monos + r.monos, deg: Math.max(l.deg, r.deg) }
+      if (size.nodes > MAX_CLEARED_NODES) return undefined
+      return { n: { tag: e.tag, left: times(a.n, factor_exprs(db)), right: times(b.n, factor_exprs(da)) }, d: [...shared, ...da, ...db], ...size }
     }
     case 'multiply': {
       const a = to_fraction(e.left), b = to_fraction(e.right)
-      return a && b ? { n: { tag: 'multiply', left: a.n, right: b.n }, d: [...a.d, ...b.d] } : undefined
+      return a && b ? within({ n: { tag: 'multiply', left: a.n, right: b.n }, d: [...a.d, ...b.d], nodes: a.nodes + b.nodes + 1, monos: a.monos * b.monos, deg: a.deg + b.deg }) : undefined
     }
     case 'divide': {
       const a = to_fraction(e.numerator), b = to_fraction(e.denominator)
       if (!a || !b) return undefined
-      const shared = common(a.d, b.d)
-      return { n: times(a.n, without(b.d, shared)), d: [...without(a.d, shared), b.n] }
+      const shared = common(a.d, b.d), up = without(b.d, shared)
+      const size = times_size(a, up)
+      if (size.nodes > MAX_CLEARED_NODES) return undefined
+      const below: Factor = { e: b.n, key: expr_key(b.n), nodes: b.nodes, monos: b.monos, deg: b.deg }
+      return { n: times(a.n, factor_exprs(up)), d: [...without(a.d, shared), below], ...size }
     }
     case 'power': {
       const a = to_fraction(e.base)
-      const k = e.exponent.tag === 'literal' ? e.exponent.value
-        : e.exponent.tag === 'negative' && e.exponent.expr.tag === 'literal' ? -e.exponent.expr.value : NaN
+      const k = integer_exponent(e.exponent)
       if (!a || !Number.isInteger(k) || Math.abs(k) > MAX_CLEARED_POWER) return undefined
       const size = Math.abs(k)
-      if (size === 0) return { n: lit(1n), d: [] }
+      if (size === 0) return { n: lit(1n), d: [], nodes: 1, monos: 1, deg: 0 }
+      const raised: Sized = { nodes: size * a.nodes + size - 1, monos: a.monos ** size, deg: a.deg * size }
+      if (raised.nodes > MAX_CLEARED_NODES || size * a.d.length > MAX_CLEARED_NODES) return undefined
       const n = product(Array.from({ length: size }, () => a.n))
       const d = Array.from({ length: size }, () => a.d).flat()
-      return k > 0 ? { n, d } : { n: product(d), d: [n] }
+      if (k > 0) return { n, d, ...raised }
+      const flipped = times_size({ nodes: 0, monos: 1, deg: 0 }, d)
+      if (flipped.nodes > MAX_CLEARED_NODES) return undefined
+      return { n: product(factor_exprs(d)), d: [{ e: n, key: expr_key(n), ...raised }], ...flipped, nodes: Math.max(1, flipped.nodes - 1) }
     }
     default: return undefined
   }
 }
 
-const clear_fractions = (c: Constraint, is_nonneg_var: (id: string) => boolean = () => false): Constraint => map_constraint(c, e => e, node => {
+/**
+ * Multiplies each comparison through by its denominators. `n_vars`, when
+ * given, is the number of unknowns, which tightens the size estimate.
+ */
+const clear_fractions = (c: Constraint, is_nonneg_var: (id: string) => boolean = () => false, n_vars?: number): Constraint => map_constraint(c, e => e, node => {
   if (node.tag === 'negation' || node.tag === 'conjunction' || node.tag === 'disjunction' || node.tag === 'conditional' || node.tag === 'biconditional') return node
   const l = to_fraction(node.left), r = to_fraction(node.right)
   if (!l || !r || (l.d.length === 0 && r.d.length === 0)) return node
   const shared = common(l.d, r.d), dl = without(l.d, shared), dr = without(r.d, shared)
-  const signed = (xs: RealExpr[]): RealExpr[] => xs.filter(x => !nonnegative_expr(x, is_nonneg_var))
-  const unsigned = (xs: RealExpr[]): RealExpr[] => xs.filter(x => nonnegative_expr(x, is_nonneg_var))
+  const signed = (xs: Factor[]): Factor[] => xs.filter(x => !nonnegative_expr(x.e, is_nonneg_var))
+  const unsigned = (xs: Factor[]): Factor[] => xs.filter(x => nonnegative_expr(x.e, is_nonneg_var))
   // Multiply both sides by each positive factor once and by every other factor squared.
-  const left = times(l.n, [...unsigned(dr), ...signed(dr), ...signed(dr), ...signed(dl), ...signed(shared)])
-  const right = times(r.n, [...unsigned(dl), ...signed(dl), ...signed(dl), ...signed(dr), ...signed(shared)])
-  return { ...node, left, right }
+  const by_left = [...unsigned(dr), ...signed(dr), ...signed(dr), ...signed(dl), ...signed(shared)]
+  const by_right = [...unsigned(dl), ...signed(dl), ...signed(dl), ...signed(dr), ...signed(shared)]
+  for (const side of [times_size(l, by_left), times_size(r, by_right)]) {
+    const monos = n_vars === undefined ? side.monos : Math.min(side.monos, monomial_count(n_vars, side.deg))
+    if (side.nodes > MAX_CLEARED_NODES || !(monos <= MAX_CLEARED_MONOMIALS)) return node
+  }
+  return { ...node, left: times(l.n, factor_exprs(by_left)), right: times(r.n, factor_exprs(by_right)) }
 })
 
 // ---------- term coordinates ----------
 const MAX_STATES_FOR_TERMS = 64
 
-const term_basis = (n: number, sets: number[][]) => {
+const term_basis = (n: number, sets: number[][], term_name = (k: number): string => `t_${k}`, state_name: (i: number) => string = state_index_id) => {
   if (n > MAX_STATES_FOR_TERMS) return undefined
   const reduced: { pivot: number, row: Q[] }[] = []
   const independent = (vector: Q[]): boolean => {
@@ -293,12 +420,12 @@ const term_basis = (n: number, sets: number[][]) => {
   for (const set of sets) {
     if (set.length <= 1 || set.length >= n) continue
     const vector = indicator(set)
-    if (independent(vector)) rows.push({ vector, name: `t_${++terms}` })
+    if (independent(vector)) rows.push({ vector, name: term_name(++terms) })
   }
   if (terms === 0) return undefined
   for (let i = 0; i < n && rows.length < n; i++) {
     const vector = indicator([i])
-    if (independent(vector)) rows.push({ vector, name: state_index_id(i) })
+    if (independent(vector)) rows.push({ vector, name: state_name(i) })
   }
   const m = rows.map((r, i) => [...r.vector, ...Array.from({ length: n }, (_, k) => k === i ? ONE : ZERO)])
   for (let col = 0; col < n; col++) {
@@ -348,8 +475,9 @@ const state_sets = (constraints: Constraint[]): number[][] => {
  */
 export const solver_input = (tt: TruthTable, constraints: Constraint[], regular: boolean, kind: SolverInputKind): string | undefined => {
   const n = tt.n_states()
+  if (n > MAX_STATES_FOR_TERMS) return undefined
   let guarded = translate(tt, constraints).map(guard_div0_conditions_in_constraint)
-  if (kind === 'terms_cleared') guarded = guarded.map(c => clear_fractions(c))
+  if (kind === 'terms_cleared') guarded = guarded.map(c => clear_fractions(c, undefined, n + tt.variables.real.length))
   const basis = term_basis(n, state_sets(guarded))
   if (basis === undefined) return undefined
   const emit = (c: Constraint): string => s_to_string(constraint_to_smtlib(c), false).split(real_variable_id('@')).join('')
@@ -518,7 +646,7 @@ const build_clique_tree = (all_letters: Letter[], constraints: Constraint[]): Cl
 // Homogeneity degree in state variables (undefined if inhomogeneous).
 const homog_degree = (e: RealExpr, is_state_var: (id: string) => boolean): number | 'zero' | undefined => {
   switch (e.tag) {
-    case 'literal': return e.value === 0 ? 'zero' : 0
+    case 'literal': return is_lit(e, 0) ? 'zero' : 0
     case 'variable': return is_state_var(e.id) ? 1 : 0
     case 'negative': return homog_degree(e.expr, is_state_var)
     case 'plus': case 'minus': {
@@ -542,8 +670,7 @@ const homog_degree = (e: RealExpr, is_state_var: (id: string) => boolean): numbe
     }
     case 'power': {
       const b = homog_degree(e.base, is_state_var)
-      const k = e.exponent.tag === 'literal' ? e.exponent.value
-        : e.exponent.tag === 'negative' && e.exponent.expr.tag === 'literal' ? -e.exponent.expr.value : NaN
+      const k = integer_exponent(e.exponent)
       if (b === undefined || !Number.isInteger(k)) return undefined
       if (k === 0) return 0
       if (b === 'zero') return k > 0 ? 'zero' : undefined
@@ -574,7 +701,7 @@ const is_lra_const = (e: RealExpr): boolean => {
   switch (e.tag) {
     case 'literal': return true
     case 'negative': return is_lra_const(e.expr)
-    case 'divide': return is_lra_const(e.numerator) && e.denominator.tag === 'literal' && e.denominator.value !== 0
+    case 'divide': return is_lra_const(e.numerator) && e.denominator.tag === 'literal' && lit_positive(e.denominator)
     default: return false
   }
 }
@@ -602,7 +729,7 @@ const poly_degree = (e: RealExpr): number | undefined => {
     }
     case 'power': {
       const b = poly_degree(e.base)
-      const k = e.exponent.tag === 'literal' ? e.exponent.value : NaN
+      const k = integer_exponent(e.exponent)
       if (b === undefined || !Number.isInteger(k) || k < 0) return undefined
       return b * k <= 1 ? b * k : undefined
     }
@@ -642,7 +769,7 @@ const simplify_real = (e: RealExpr, positive_vars: ReadonlySet<string>): RealExp
       const l = simplify_real(e.left, positive_vars), r = simplify_real(e.right, positive_vars)
       if (is_lit(r, 0)) return l
       if (is_lit(l, 0)) return simplify_real({ tag: 'negative', expr: r }, positive_vars)
-      if (expr_key(l) === expr_key(r)) return lit_num(0)
+      if (same_expr(l, r)) return lit_num(0)
       return { tag: 'minus', left: l, right: r }
     }
     case 'multiply': {
@@ -657,17 +784,17 @@ const simplify_real = (e: RealExpr, positive_vars: ReadonlySet<string>): RealExp
       if (is_lit(d, 1)) return n
       if (strictly_positive_expr(d, positive_vars)) {
         if (is_lit(n, 0)) return lit_num(0)
-        if (expr_key(n) === expr_key(d)) return lit_num(1)
-        if (n.tag === 'negative' && expr_key(n.expr) === expr_key(d)) return { tag: 'negative', expr: lit_num(1) }
+        if (same_expr(n, d)) return lit_num(1)
+        if (n.tag === 'negative' && same_expr(n.expr, d)) return { tag: 'negative', expr: lit_num(1) }
       }
       return { tag: 'divide', numerator: n, denominator: d }
     }
     case 'power': {
       const b = simplify_real(e.base, positive_vars)
       if (e.exponent.tag === 'literal') {
-        if (e.exponent.value === 0) return lit_num(1)
-        if (e.exponent.value === 1) return b
-        if (is_lit(b, 0) && e.exponent.value > 0) return lit_num(0)
+        if (is_lit(e.exponent, 0)) return lit_num(1)
+        if (is_lit(e.exponent, 1)) return b
+        if (is_lit(b, 0) && lit_positive(e.exponent)) return lit_num(0)
         if (is_lit(b, 1)) return lit_num(1)
       }
       return { ...e, base: b }
@@ -675,6 +802,12 @@ const simplify_real = (e: RealExpr, positive_vars: ReadonlySet<string>): RealExp
     default: return e
   }
 }
+
+// Every pass of the reduction costs about (buckets x probability terms). Past
+// this size the optional passes (unused-bucket zeroing, projective scaling,
+// the sum-sign case split) are skipped, so that planning a problem on a large
+// table costs about as much as writing its usual input.
+const MAX_REDUCTION_WORK = 200_000
 
 type ReducedEncoding = {
   clique_count: number
@@ -684,10 +817,16 @@ type ReducedEncoding = {
   zeroed_count: number
   instant_unsat: boolean
   is_linear: boolean
-  smt_base: string
-  smt_cleared: string
-  smt_linear?: string
+  /** Buckets times probability terms: what one pass over the constraints costs. */
+  work: number
+  // Each text is built when first asked for; not every plan uses both.
+  smt_base: () => string
+  smt_cleared: () => string
+  smt_linear?: () => string
   lift_standard: ModelLift
+  /** Term-coordinate input on the reduced problem, when it has one. */
+  smt_terms: (kind: SolverInputKind, strict: boolean) => string | undefined
+  lift_terms: ModelLift
   smt_proj?: string
   lift_proj?: ModelLift
 }
@@ -713,10 +852,12 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
       add_event(e.b, l)
     }
   }
+  let n_terms = 0
   const collect_ev_real = (e: RealExpr) => {
     switch (e.tag) {
-      case 'probability': add_event(find_clique(e.arg), e.arg); break
+      case 'probability': n_terms++; add_event(find_clique(e.arg), e.arg); break
       case 'given_probability': {
+        n_terms++
         const ci = find_clique({ tag: 'conjunction', left: e.arg, right: e.given })
         add_event(ci, { tag: 'conjunction', left: e.arg, right: e.given })
         add_event(ci, e.given)
@@ -747,25 +888,40 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
     local_state_to_bucket: number[]
     orig_state_to_bucket: number[]
     var_names: string[]
+    position: Map<string, number>
   }
   const n_orig = tt.n_states()
   const clique_infos: CliqueInfo[] = tree.cliques.map((letters, ci) => {
     const k = letters.length
     const n_states = 1 << k
     const evs = clique_events[ci]
-    const sig_map = new Map<string, number>()
+    const position = new Map(letters.map((l, i) => [letter_string(l), i]))
+    // Split the states by one event at a time, stopping once every state is
+    // on its own (later events cannot split further). `part[s]` names the
+    // part of state s so far.
+    const part = new Array<number>(n_states).fill(0)
+    let parts = 1
+    for (const ev of evs) {
+      if (parts === n_states) break
+      const renumbered = new Map<number, number>()
+      for (let s = 0; s < n_states; s++) {
+        const get_val = (l: Letter): boolean => ((s >> (k - 1 - position.get(letter_string(l))!)) & 1) === 0
+        const split = part[s] * 2 + (eval_sentence(get_val, ev) ? 1 : 0)
+        let id = renumbered.get(split)
+        if (id === undefined) renumbered.set(split, id = renumbered.size)
+        part[s] = id
+      }
+      parts = renumbered.size
+    }
+    // Buckets are numbered in the order of their first state.
+    const bucket_of_part = new Map<number, number>()
     const buckets: number[][] = []
     const local_state_to_bucket: number[] = new Array<number>(n_states)
     for (let s = 0; s < n_states; s++) {
-      const get_val = (l: Letter): boolean => {
-        const idx = letters.findIndex(x => letter_string(x) === letter_string(l))
-        return ((s >> (k - 1 - idx)) & 1) === 0
-      }
-      const sig = evs.map(ev => eval_sentence(get_val, ev) ? '1' : '0').join('')
-      let bi = sig_map.get(sig)
+      let bi = bucket_of_part.get(part[s])
       if (bi === undefined) {
         bi = buckets.length
-        sig_map.set(sig, bi)
+        bucket_of_part.set(part[s], bi)
         buckets.push([])
       }
       buckets[bi].push(s)
@@ -781,21 +937,26 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
       orig_state_to_bucket[oi] = local_state_to_bucket[local_s]
     }
     const var_names = buckets.map((_, bi) => `@b_${ci}_${bi}`)
-    return { letters, n_states, buckets, local_state_to_bucket, orig_state_to_bucket, var_names }
+    return { letters, n_states, buckets, local_state_to_bucket, orig_state_to_bucket, var_names, position }
   })
 
+  // The same few sentences are looked up in every pass below, and each lookup
+  // walks the clique's whole table, so the answers are kept.
+  const bucket_cache = new Map<string, number[]>()
   const sentence_to_buckets = (ci: number, s: Sentence): number[] => {
+    const cache_key = `${ci}:${JSON.stringify(s)}`
+    const known = bucket_cache.get(cache_key)
+    if (known !== undefined) return known
     const info = clique_infos[ci]
     const k = info.letters.length
     const hit = new Set<number>()
     for (let st = 0; st < info.n_states; st++) {
-      const get_val = (l: Letter): boolean => {
-        const idx = info.letters.findIndex(x => letter_string(x) === letter_string(l))
-        return ((st >> (k - 1 - idx)) & 1) === 0
-      }
+      const get_val = (l: Letter): boolean => ((st >> (k - 1 - info.position.get(letter_string(l))!)) & 1) === 0
       if (eval_sentence(get_val, s)) hit.add(info.local_state_to_bucket[st])
     }
-    return [...hit].sort((a, b) => a - b)
+    const found = [...hit].sort((a, b) => a - b)
+    bucket_cache.set(cache_key, found)
+    return found
   }
 
   // Zero-state propagation from top-level asserted conjunctions only.
@@ -832,22 +993,24 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
 
   for (const c of top_level) {
     if (c.tag === 'equal') {
-      if (c.right.tag === 'literal' && (c.right.value === 0 || c.right.value === 1)) mark_zero_one(c.left, c.right.value)
-      if (c.left.tag === 'literal' && (c.left.value === 0 || c.left.value === 1)) mark_zero_one(c.right, c.left.value)
+      if (is_lit(c.right, 0)) mark_zero_one(c.left, 0)
+      if (is_lit(c.right, 1)) mark_zero_one(c.left, 1)
+      if (is_lit(c.left, 0)) mark_zero_one(c.right, 0)
+      if (is_lit(c.left, 1)) mark_zero_one(c.right, 1)
     } else if (c.tag === 'less_than_or_equal') {
-      if (c.right.tag === 'literal' && c.right.value === 0) mark_zero_one(c.left, 0)
-      if (c.left.tag === 'literal' && c.left.value === 1) mark_zero_one(c.right, 1)
+      if (is_lit(c.right, 0)) mark_zero_one(c.left, 0)
+      if (is_lit(c.left, 1)) mark_zero_one(c.right, 1)
     } else if (c.tag === 'greater_than_or_equal') {
-      if (c.right.tag === 'literal' && c.right.value === 1) mark_zero_one(c.left, 1)
-      if (c.left.tag === 'literal' && c.left.value === 0) mark_zero_one(c.right, 0)
+      if (is_lit(c.right, 1)) mark_zero_one(c.left, 1)
+      if (is_lit(c.left, 0)) mark_zero_one(c.right, 0)
     } else if (c.tag === 'greater_than') {
-      if (c.right.tag === 'literal' && c.right.value === 0 && c.left.tag === 'probability') {
+      if (is_lit(c.right, 0) && c.left.tag === 'probability') {
         const ci = find_clique(c.left.arg)
         const bs = sentence_to_buckets(ci, c.left.arg)
         if (bs.length === 1) positive_buckets.add(clique_infos[ci].var_names[bs[0]])
       }
     } else if (c.tag === 'less_than') {
-      if (c.left.tag === 'literal' && c.left.value === 0 && c.right.tag === 'probability') {
+      if (is_lit(c.left, 0) && c.right.tag === 'probability') {
         const ci = find_clique(c.right.arg)
         const bs = sentence_to_buckets(ci, c.right.arg)
         if (bs.length === 1) positive_buckets.add(clique_infos[ci].var_names[bs[0]])
@@ -888,14 +1051,17 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
   }
 
   const is_state_var = (id: string) => id.startsWith('@b_')
+  const n_unknowns = all_bucket_vars.length + tt.variables.real.length
 
   const sum_vars = (vars: string[]): RealExpr => {
     const live = vars.filter(v => !zero_buckets.has(v))
     if (live.length === 0) return lit_num(0)
-    return live.map<RealExpr>(v => ({ tag: 'variable', id: v })).reduce((a, b) => ({ tag: 'plus', left: a, right: b }))
+    return balanced_sum(live.map<RealExpr>(v => ({ tag: 'variable', id: v })))
   }
 
-  const trans_real = (e: RealExpr, collapse_full_clique: boolean): RealExpr => {
+  // `total` writes the sum of a set of bucket variables (sum_vars, or a
+  // placeholder for it in the term-coordinate inputs).
+  const trans_real = (e: RealExpr, collapse_full_clique: boolean, total: (vars: string[]) => RealExpr = sum_vars): RealExpr => {
     switch (e.tag) {
       case 'literal': case 'variable': return e
       case 'probability': {
@@ -907,7 +1073,7 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
           const hit = new Set(vars)
           if (live_in_clique.length > 0 && live_in_clique.every(v => hit.has(v))) return lit_num(1)
         }
-        return sum_vars(vars)
+        return total(vars)
       }
       case 'given_probability': {
         const ci = find_clique({ tag: 'conjunction', left: e.arg, right: e.given })
@@ -916,15 +1082,15 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
         if (collapse_full_clique) {
           const live_in_clique = clique_infos[ci].var_names.filter(v => !zero_buckets.has(v))
           const hit = new Set(den_vars)
-          if (live_in_clique.length > 0 && live_in_clique.every(v => hit.has(v))) return sum_vars(num_vars)
+          if (live_in_clique.length > 0 && live_in_clique.every(v => hit.has(v))) return total(num_vars)
         }
-        return { tag: 'divide', numerator: sum_vars(num_vars), denominator: sum_vars(den_vars) }
+        return { tag: 'divide', numerator: total(num_vars), denominator: total(den_vars) }
       }
-      case 'negative': return { tag: 'negative', expr: trans_real(e.expr, collapse_full_clique) }
+      case 'negative': return { tag: 'negative', expr: trans_real(e.expr, collapse_full_clique, total) }
       case 'plus': case 'minus': case 'multiply':
-        return { tag: e.tag, left: trans_real(e.left, collapse_full_clique), right: trans_real(e.right, collapse_full_clique) }
-      case 'divide': return { tag: 'divide', numerator: trans_real(e.numerator, collapse_full_clique), denominator: trans_real(e.denominator, collapse_full_clique) }
-      case 'power': return { tag: 'power', base: trans_real(e.base, collapse_full_clique), exponent: trans_real(e.exponent, collapse_full_clique) }
+        return { tag: e.tag, left: trans_real(e.left, collapse_full_clique, total), right: trans_real(e.right, collapse_full_clique, total) }
+      case 'divide': return { tag: 'divide', numerator: trans_real(e.numerator, collapse_full_clique, total), denominator: trans_real(e.denominator, collapse_full_clique, total) }
+      case 'power': return { tag: 'power', base: trans_real(e.base, collapse_full_clique, total), exponent: trans_real(e.exponent, collapse_full_clique, total) }
       default: return e
     }
   }
@@ -936,7 +1102,9 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
   // top-level atomic conditional probability guarantees positive mass on the used
   // buckets U, rescaling U to sum to 1 and setting unused buckets W = 0 is an exact
   // equivalence for both SAT and UNSAT.
-  if (!regular && !instant_unsat && clique_infos.length === 1) {
+  const work = all_bucket_vars.length * Math.max(1, n_terms)
+  const large = work > MAX_REDUCTION_WORK
+  if (!large && !regular && !instant_unsat && clique_infos.length === 1) {
     const expr_has_given = (e: RealExpr): boolean => {
       switch (e.tag) {
         case 'given_probability': return true
@@ -954,7 +1122,7 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
     )
     if (has_top_level_atomic_given) {
       const pre_h = guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, false)), e => simplify_real(e, positive_buckets)))
-      const pre_cleared = pre_h.map(c => map_constraint(clear_fractions(c, is_state_var), e => simplify_real(e, positive_buckets)))
+      const pre_cleared = pre_h.map(c => map_constraint(clear_fractions(c, is_state_var, n_unknowns), e => simplify_real(e, positive_buckets)))
       if (pre_cleared.every(c => constraint_is_homogeneous(c, is_state_var))) {
         const used_vars = new Set<string>()
         const collect_used = (e: RealExpr) => {
@@ -976,8 +1144,14 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
   }
 
   const active_vars = all_bucket_vars.filter(v => !zero_buckets.has(v))
-  const translated_cs = guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, true)), e => simplify_real(e, positive_buckets)))
-  const cleared_cs = translated_cs.map(c => map_constraint(clear_fractions(c, is_state_var), e => simplify_real(e, positive_buckets)))
+  // Each of these is one pass over every constraint and every bucket, so each
+  // is made when first needed.
+  const once = <T>(build: () => T): (() => T) => {
+    let made: { value: T } | undefined
+    return () => (made ??= { value: build() }).value
+  }
+  const translated_cs = once(() => guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, true)), e => simplify_real(e, positive_buckets))))
+  const cleared_cs = once(() => translated_cs().map(c => map_constraint(clear_fractions(c, is_state_var, n_unknowns), e => simplify_real(e, positive_buckets))))
 
   // Separator consistency equalities and lift metadata.
   const sep_eqs: Constraint[] = []
@@ -1065,13 +1239,107 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
     return lines.join('\n')
   }
 
-  const is_linear = cleared_cs.every(constraint_is_linear) && sep_eqs.every(constraint_is_linear)
-  const smt_base = build_smt('QF_NRA', translated_cs)
-  const smt_cleared = build_smt('QF_NRA', cleared_cs)
-  const smt_linear = is_linear ? build_smt('QF_LRA', cleared_cs) : undefined
+  // On a large table, first test the shape of the constraints with one unknown
+  // standing for each probability. Only if that shape is linear are the real
+  // sums written out and tested; otherwise the problem goes to the nonlinear
+  // plan, which is always exact.
+  const linear_shape = (): boolean => {
+    const stand_ins = new Map<string, RealExpr>()
+    const stand_in = (s: Sentence): RealExpr => {
+      const key = JSON.stringify(s)
+      let unknown = stand_ins.get(key)
+      if (unknown === undefined) stand_ins.set(key, unknown = { tag: 'variable', id: `@p_${stand_ins.size}` })
+      return unknown
+    }
+    const shape = (e: RealExpr): RealExpr => {
+      switch (e.tag) {
+        case 'probability': return stand_in(e.arg)
+        case 'given_probability': return { tag: 'divide', numerator: stand_in({ tag: 'conjunction', left: e.arg, right: e.given }), denominator: stand_in(e.given) }
+        case 'negative': return { tag: 'negative', expr: shape(e.expr) }
+        case 'plus': case 'minus': case 'multiply': return { tag: e.tag, left: shape(e.left), right: shape(e.right) }
+        case 'divide': return { tag: 'divide', numerator: shape(e.numerator), denominator: shape(e.denominator) }
+        case 'power': return { tag: 'power', base: shape(e.base), exponent: e.exponent }
+        default: return e
+      }
+    }
+    return guarded_orig.every(c => constraint_is_linear(clear_fractions(map_constraint(c, shape), id => id.startsWith('@p_'))))
+  }
+  const is_linear = (!large || linear_shape()) && cleared_cs().every(constraint_is_linear) && sep_eqs.every(constraint_is_linear)
+  const smt_base = once(() => build_smt('QF_NRA', translated_cs()))
+  const smt_cleared = once(() => build_smt('QF_NRA', cleared_cs()))
+  // The linear input is the cleared input under another logic name.
+  const smt_linear = is_linear ? once(() => build_smt('QF_LRA', cleared_cs())) : undefined
   const lift_standard: ModelLift = {
     kind: 'reduced',
     cliques: lift_cliques_std,
+    projective: false,
+    separators: lift_separators,
+  }
+
+  // Term coordinates on the reduced problem, as solver_input makes them on the
+  // whole table: within each clique, every probability term that is a sum of
+  // two or more buckets becomes an unknown of its own. A letter that the other
+  // constraints never mention then leaves these inputs as they were, where the
+  // whole-table input doubles in size and is not made at all past 64 states.
+  // `strict` asks for every live bucket to be positive.
+  const bucket_index = new Map(all_bucket_vars.map((v, i) => [v, i]))
+  const bucket_clique: number[] = []
+  clique_infos.forEach((info, ci) => info.var_names.forEach(() => bucket_clique.push(ci)))
+  const smt_terms = (kind: SolverInputKind, strict: boolean): string | undefined => {
+    const live = clique_infos.map(info => info.var_names.filter(v => !zero_buckets.has(v)))
+    if (live.some(vs => vs.length > MAX_STATES_FOR_TERMS)) return undefined
+    const as_set = (vars: string[]): RealExpr => {
+      const kept = vars.filter(v => !zero_buckets.has(v))
+      return kept.length === 0 ? lit_num(0) : { tag: 'state_variable_sum', indices: kept.map(v => bucket_index.get(v)!) }
+    }
+    let cs = guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, true, as_set)), e => simplify_real(e, positive_buckets)))
+    if (kind === 'terms_cleared') cs = cs.map(c => clear_fractions(c, undefined, n_unknowns))
+    const sets = state_sets(cs)
+    // Bucket index -> its place among the live buckets of its clique.
+    const place = new Map<number, number>()
+    live.forEach(vs => vs.forEach((v, i) => place.set(bucket_index.get(v)!, i)))
+    const bases = live.map((vs, ci) => vs.length < 2 ? undefined : term_basis(
+      vs.length,
+      sets.filter(set => bucket_clique[set[0]] === ci).map(set => set.map(i => place.get(i)!)),
+      k => `t_${ci}_${k}`,
+      i => vs[i].slice(1),
+    ))
+    if (bases.every(basis => basis === undefined)) return undefined
+    const bucket = (v: string): RealExpr => ({ tag: 'variable', id: v })
+    const lines: string[] = ['(set-logic QF_NRA)']
+    for (const id of tt.variables.real) lines.push(`(declare-const ${real_variable_id(id)} Real)`)
+    live.forEach((vs, ci) => {
+      for (const v of vs) lines.push(`(declare-const ${v.slice(1)} Real)`)
+      for (let k = 1; k <= (bases[ci]?.terms ?? 0); k++) lines.push(`(declare-const t_${ci}_${k} Real)`)
+    })
+    live.forEach((vs, ci) => {
+      const basis = bases[ci]
+      if (basis === undefined) {
+        // No compound term in this clique: its buckets as they are, summing to 1.
+        if (vs.length > 0) lines.push(`(assert ${emit_c({ tag: 'equal', left: sum_vars(vs), right: lit_num(1) })})`)
+      } else {
+        const coordinates = new Set(basis.names)
+        vs.forEach((v, i) => {
+          if (!coordinates.has(v.slice(1))) lines.push(`(assert ${emit_c({ tag: 'equal', left: bucket(v), right: basis.affine([i]) })})`)
+        })
+      }
+      for (const v of vs) lines.push(`(assert ${emit_c({ tag: strict ? 'greater_than' : 'greater_than_or_equal', left: bucket(v), right: lit_num(0) })})`)
+    })
+    for (const eq of sep_eqs) lines.push(`(assert ${emit_c(eq)})`)
+    const spell = (svs: StateSum): RealExpr => {
+      const basis = bases[bucket_clique[svs.indices[0]]]
+      return basis === undefined ? sum_vars(svs.indices.map(i => all_bucket_vars[i])) : basis.affine(svs.indices.map(i => place.get(i)!))
+    }
+    for (const c of cs) lines.push(`(assert ${emit_c(map_constraint(c, e => map_real(e, spell)))})`)
+    return lines.join('\n')
+  }
+  const lift_terms: ModelLift = {
+    kind: 'reduced',
+    cliques: clique_infos.map(info => ({
+      state_to_bucket: info.orig_state_to_bucket,
+      bucket_sizes: info.buckets.map(b => b.length),
+      bucket_exprs: info.var_names.map((v): ReducedBucketExpr => zero_buckets.has(v) ? { kind: 'zero' } : { kind: 'var', name: v.slice(1) }),
+    })),
     projective: false,
     separators: lift_separators,
   }
@@ -1084,11 +1352,11 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
   //     translate Pr(X) -> sum(X) / sum(active_vars), making the system homogeneous.
   let smt_proj: string | undefined
   let lift_proj: ModelLift | undefined
-  if (clique_infos.length === 1 && active_vars.length > 1) {
+  if (!large && clique_infos.length === 1 && active_vars.length > 1) {
     const pos_live = active_vars.find(v => positive_buckets.has(v))
     if (pos_live !== undefined) {
       const h_cs = guarded_orig.map(c => map_constraint(map_constraint(c, e => trans_real(e, false)), e => simplify_real(e, positive_buckets)))
-      const h_cleared = h_cs.map(c => map_constraint(clear_fractions(c, is_state_var), e => simplify_real(e, positive_buckets)))
+      const h_cleared = h_cs.map(c => map_constraint(clear_fractions(c, is_state_var, n_unknowns), e => simplify_real(e, positive_buckets)))
       const strictly_homog = h_cleared.every(c => constraint_is_homogeneous(c, is_state_var))
 
       let proj_cleared: Constraint[] | undefined = strictly_homog ? h_cleared : undefined
@@ -1118,7 +1386,7 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
           }
         }
         const gp_cs = guarded_orig.map(c => map_constraint(map_constraint(c, trans_gen_proj), e => simplify_real(e, positive_buckets)))
-        const gp_cleared = gp_cs.map(c => map_constraint(clear_fractions(c, is_state_var), e => simplify_real(e, positive_buckets)))
+        const gp_cleared = gp_cs.map(c => map_constraint(clear_fractions(c, is_state_var, n_unknowns), e => simplify_real(e, positive_buckets)))
         if (gp_cleared.every(c => constraint_is_homogeneous(c, is_state_var))) {
           proj_cleared = gp_cleared
         }
@@ -1174,10 +1442,13 @@ const build_reduced = (tt: TruthTable, constraints: Constraint[], regular: boole
     zeroed_count: zero_buckets.size,
     instant_unsat,
     is_linear,
+    work,
     smt_base,
     smt_cleared,
     smt_linear,
     lift_standard,
+    smt_terms,
+    lift_terms,
     smt_proj,
     lift_proj,
   }
@@ -1293,17 +1564,10 @@ const norm_rat = (num: bigint, den: bigint): ExactRat => {
 }
 
 const parse_exact_literal_rat = (value: number, source?: string): ExactRat | undefined => {
-  if (source !== undefined) {
-    const s = source.trim()
-    if (/^\d+$/.test(s)) return { num: BigInt(s), den: 1n }
-    const dec = /^(\d+)\.(\d+)$/.exec(s)
-    if (dec) return norm_rat(BigInt(dec[1] + dec[2]), 10n ** BigInt(dec[2].length))
-    return undefined
-  }
-  if (Number.isInteger(value) && Number.isSafeInteger(value)) {
-    return { num: BigInt(value), den: 1n }
-  }
-  return undefined
+  // An ordinary decimal such as 0.5 carries no `source` (its double prints
+  // back as typed), so its digits are read from the value, as elsewhere.
+  const exact = literal_exact({ value, source })
+  return exact && { num: exact.n, den: exact.d }
 }
 
 const eval_const_rat = (e: RealExpr): ExactRat | undefined => {
@@ -1495,14 +1759,29 @@ const build_sum_sign_branch_sets = (constraints: Constraint[]): Constraint[][][]
   return []
 }
 
+// Z3 reads an input on the page's own thread, before the attempt's clock
+// starts: about a third of a second per million characters. A short attempt
+// whose input would take as long to read as the attempt may run is left out.
+const INPUT_CHARS_PER_MS = 1000
+// The solver text reaches Z3 through its 20 MB stack; a longer text stops Z3
+// for every later solve until the page is reloaded.
+const MAX_INPUT_CHARS = 16_000_000
+// With `remaining_share`, `ms` is only an upper limit; this one never binds.
+const NO_LIMIT_MS = 86_400_000
+
 /**
  * Builds the complete exact solver plan for a problem: structural reductions,
  * pure linear fast path, projective encodings, term-coordinate portfolio, and
- * sound one-sided monotonicity shortcuts, plus the fallback input.
+ * sound one-sided monotonicity shortcuts. The fallback is always the usual
+ * input (`states_smtlib`). When the reduction changes the unknowns, the reduced
+ * input is the last attempt, with half of the time then left; the usual input
+ * has the other half, so a problem that it answers is not lost to a reduced
+ * input that is harder for Z3.
  */
 export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], regular: boolean, states_smtlib: string): SolverPlan => {
+  const usual = { fallback_smtlib: states_smtlib, fallback_lift: { kind: 'direct' } as ModelLift }
   if (tt.n_letters() === 0) {
-    return { instant_unsat: false, attempts: [], fallback_smtlib: states_smtlib, fallback_lift: { kind: 'direct' } }
+    return { instant_unsat: false, attempts: [], ...usual }
   }
 
   let red: ReducedEncoding | undefined
@@ -1514,35 +1793,47 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
   }
 
   if (red?.instant_unsat) {
-    return { instant_unsat: true, attempts: [], fallback_smtlib: states_smtlib, fallback_lift: { kind: 'direct' } }
+    return { instant_unsat: true, attempts: [], ...usual }
   }
 
   // 1. Pure linear fast path (QF_LRA): exact and complete with full budget.
   if (red?.is_linear && red.smt_linear !== undefined) {
-    return {
-      instant_unsat: false,
-      attempts: [{
-        smtlib: red.smt_linear,
-        strategy: { tactic: 'qflra' },
-        ms: 1000,
-        accept: 'both',
-        lift: red.lift_standard,
-        full_budget: true,
-      }],
-      fallback_smtlib: red.smt_cleared,
-      fallback_lift: red.lift_standard,
+    const linear = red.smt_linear()
+    if (linear.length <= MAX_INPUT_CHARS) {
+      return {
+        instant_unsat: false,
+        attempts: [{
+          smtlib: linear,
+          strategy: { tactic: 'qflra' },
+          ms: 1000,
+          accept: 'both',
+          lift: red.lift_standard,
+          full_budget: true,
+        }],
+        ...usual,
+      }
     }
+    // Too long for Z3 to take: plan as if there were no reduction.
+    red = undefined
   }
 
   const attempts: PlannedAttempt[] = []
+  // A short attempt is added only if Z3 can read its input in a fraction of its time.
+  const add = (attempt: PlannedAttempt) => {
+    const chars = (attempt.unsat_branches ?? [attempt.smtlib]).reduce((total, text) => total + text.length, 0)
+    if (chars <= attempt.ms * INPUT_CHARS_PER_MS) attempts.push(attempt)
+  }
   const structural_shrink = red !== undefined && (red.clique_count > 1 || red.bucket_count < red.original_states)
   const shrank = red !== undefined && red.active_count < red.original_states
 
   // Sound unsat-only sum-sign case split: decouples sums of >= 2 ratio/conditional
   // terms against a constant (e.g., coherence averages) into independent per-summand
   // branches so Z3 never mixes their denominators or polynomials together.
+  // Each branch is reduced on its own, so on a large table the split is not made.
   const sum_sign_branch_groups: string[][] = []
-  for (const branch_constraints of build_sum_sign_branch_sets(constraints)) {
+  const branch_sets = red === undefined ? [] : build_sum_sign_branch_sets(constraints)
+  const branch_count = branch_sets.reduce((total, set) => total + set.length, 0)
+  for (const branch_constraints of red !== undefined && red.work * branch_count <= MAX_REDUCTION_WORK ? branch_sets : []) {
     const branch_smts: string[] = []
     let all_instant_unsat = true
     for (const bc of branch_constraints) {
@@ -1554,13 +1845,13 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
       }
       if (red_b?.instant_unsat) continue
       all_instant_unsat = false
-      branch_smts.push(red_b?.smt_proj ?? red_b?.smt_cleared ?? build_states_smt(tt, bc, regular))
+      branch_smts.push(red_b?.smt_proj ?? red_b?.smt_cleared() ?? build_states_smt(tt, bc, regular))
     }
     if (all_instant_unsat) {
-      return { instant_unsat: true, attempts: [], fallback_smtlib: states_smtlib, fallback_lift: { kind: 'direct' } }
+      return { instant_unsat: true, attempts: [], ...usual }
     }
     sum_sign_branch_groups.push(branch_smts)
-    attempts.push({
+    add({
       smtlib: branch_smts[0],
       unsat_branches: branch_smts,
       strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } },
@@ -1569,9 +1860,16 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
     })
   }
 
-  const try_solver_input = (reg: boolean, kind: SolverInputKind): string | undefined => {
+  // Term-coordinate inputs: on the reduced problem when the reduction changes
+  // the unknowns, on the whole table otherwise.
+  const terms_input = (strict: boolean, kind: SolverInputKind, reduced = structural_shrink): { smtlib: string, lift?: ModelLift } | undefined => {
     try {
-      return solver_input(tt, constraints, reg, kind)
+      if (red !== undefined && reduced) {
+        const smtlib = red.smt_terms(kind, strict)
+        return smtlib === undefined ? undefined : { smtlib, lift: red.lift_terms }
+      }
+      const smtlib = solver_input(tt, constraints, strict, kind)
+      return smtlib === undefined ? undefined : { smtlib }
     } catch (error) {
       console.error(`Unable to build the ${kind} solver input`, error)
       return undefined
@@ -1581,44 +1879,51 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
   // 2. Structural shrinkage (clique decomposition or coarsest partition): reduced encodings first.
   if (red !== undefined && structural_shrink) {
     if (red.smt_proj !== undefined && red.lift_proj !== undefined) {
-      attempts.push({ smtlib: red.smt_proj, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 120, lift: red.lift_proj })
+      add({ smtlib: red.smt_proj, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 120, lift: red.lift_proj })
     }
-    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'default' }, ms: 200, lift: red.lift_standard })
-    attempts.push({ smtlib: red.smt_base, strategy: { tactic: 'default' }, ms: 150, lift: red.lift_standard })
-    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'pre-nlsat', params: { lws: false } }, ms: 250, lift: red.lift_standard })
-    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 250, lift: red.lift_standard })
+    add({ smtlib: red.smt_cleared(), strategy: { tactic: 'default' }, ms: 200, lift: red.lift_standard })
+    add({ smtlib: red.smt_base(), strategy: { tactic: 'default' }, ms: 150, lift: red.lift_standard })
+    add({ smtlib: red.smt_cleared(), strategy: { tactic: 'pre-nlsat', params: { lws: false } }, ms: 250, lift: red.lift_standard })
+    add({ smtlib: red.smt_cleared(), strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 250, lift: red.lift_standard })
   } else if (red?.smt_proj !== undefined && red.lift_proj !== undefined) {
     // Strictly homogeneous single-clique problem (e.g. Wason KO, Simpson s/l bounds).
-    attempts.push({ smtlib: red.smt_proj, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 100, lift: red.lift_proj })
+    add({ smtlib: red.smt_proj, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 100, lift: red.lift_proj })
   }
 
   // 3. Fast term-coordinate slices.
-  const terms = try_solver_input(regular, 'terms')
-  const terms_cleared = try_solver_input(regular, 'terms_cleared')
+  const terms = terms_input(regular, 'terms')
+  const terms_cleared = terms_input(regular, 'terms_cleared')
   if (terms !== undefined) {
-    attempts.push({ smtlib: terms, strategy: { tactic: 'default' }, ms: 200 })
-    attempts.push({ smtlib: terms, strategy: { tactic: 'qfnra-nlsat', params: { reorder: false } }, ms: 200 })
-    attempts.push({ smtlib: terms, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 250 })
+    add({ ...terms, strategy: { tactic: 'default' }, ms: 200 })
+    add({ ...terms, strategy: { tactic: 'qfnra-nlsat', params: { reorder: false } }, ms: 200 })
+    add({ ...terms, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 250 })
+  }
+
+  // On small tables the original term basis can solve a chain of
+  // conditionals much faster than the reduced basis. Keep one short try.
+  if (structural_shrink && tt.n_states() <= MAX_STATES_FOR_TERMS) {
+    const full = terms_input(regular, 'terms', false)
+    if (full) add({ ...full, strategy: { tactic: 'qfnra-nlsat', params: { reorder: false } }, ms: 200 })
   }
 
   // Zero-only shrinkage (e.g. Wason theorems where Pr(B | H & R) = 1 zeroes one state).
   if (red !== undefined && !structural_shrink && shrank) {
-    attempts.push({ smtlib: red.smt_base, strategy: { tactic: 'default' }, ms: 150, lift: red.lift_standard })
-    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 300, lift: red.lift_standard })
+    add({ smtlib: red.smt_base(), strategy: { tactic: 'default' }, ms: 150, lift: red.lift_standard })
+    add({ smtlib: red.smt_cleared(), strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 300, lift: red.lift_standard })
   }
 
   // 4. Generalized projective scaling for conditional-heavy Regular problems.
   if (!shrank && red?.smt_proj === undefined) {
     const gen_proj = build_gen_proj(tt, constraints, regular)
     if (gen_proj !== undefined) {
-      attempts.push({ smtlib: gen_proj.smtlib, strategy: { tactic: 'default' }, ms: 150, lift: gen_proj.lift })
+      add({ smtlib: gen_proj.smtlib, strategy: { tactic: 'default' }, ms: 150, lift: gen_proj.lift })
     }
   }
 
   // Deeper sum-sign case split (e.g., non-regular coherence theorems), bounded by
   // a share of remaining time so earlier attempts are never starved.
   for (const branch_smts of sum_sign_branch_groups) {
-    attempts.push({
+    add({
       smtlib: branch_smts[0],
       unsat_branches: branch_smts,
       strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } },
@@ -1631,39 +1936,45 @@ export const build_solver_plan = (tt: TruthTable, constraints: Constraint[], reg
   // 5. Raw states/vos1 + sound one-sided monotonicity shortcuts.
   //    - When regular=true: a non-regular attempt is accepted ONLY on UNSAT.
   //    - When regular=false: a regular attempt is accepted ONLY on SAT.
-  attempts.push({ smtlib: states_smtlib, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 200 })
+  add({ smtlib: states_smtlib, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 200 })
   if (regular) {
-    const non_reg_states = build_states_smt(tt, constraints, false)
-    attempts.push({ smtlib: non_reg_states, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 200, accept: 'unsat-only' })
+    if (states_smtlib.length <= 200 * INPUT_CHARS_PER_MS) {
+      const non_reg_states = build_states_smt(tt, constraints, false)
+      add({ smtlib: non_reg_states, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 200, accept: 'unsat-only' })
+    }
   } else {
-    const reg_terms = try_solver_input(true, 'terms')
+    const reg_terms = terms_input(true, 'terms')
     if (reg_terms !== undefined) {
-      attempts.push({ smtlib: reg_terms, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 250, accept: 'sat-only' })
+      add({ ...reg_terms, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 250, accept: 'sat-only' })
     }
   }
 
   // 6. Complementary raw vos2, smt, and terms_cleared slices.
   if (terms !== undefined) {
-    attempts.push({ smtlib: terms, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 800 })
-    attempts.push({ smtlib: terms, strategy: { tactic: 'smt' }, ms: 250 })
+    add({ ...terms, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 2 } }, ms: 800 })
+    add({ ...terms, strategy: { tactic: 'smt' }, ms: 250 })
   }
   if (terms_cleared !== undefined) {
-    attempts.push({ smtlib: terms_cleared, strategy: { tactic: 'default' }, ms: 500 })
+    add({ ...terms_cleared, strategy: { tactic: 'default' }, ms: 500 })
   }
 
   // 7. Longer slices for genuinely hard problems.
   if (red !== undefined && structural_shrink) {
-    attempts.push({ smtlib: red.smt_cleared, strategy: { tactic: 'default' }, ms: 2000, lift: red.lift_standard })
+    add({ smtlib: red.smt_cleared(), strategy: { tactic: 'default' }, ms: 2000, lift: red.lift_standard })
+    // The usual input as the fallback will run it, so that a problem it
+    // answers in seconds does not wait for the reduced input's long turn.
+    add({ smtlib: states_smtlib, strategy: { tactic: 'default' }, ms: 3000 })
   }
-  attempts.push({ smtlib: states_smtlib, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 2000 })
+  add({ smtlib: states_smtlib, strategy: { tactic: 'qfnra-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 2000 })
   if (terms_cleared !== undefined) {
-    attempts.push({ smtlib: terms_cleared, strategy: { tactic: 'default' }, ms: 2000 })
+    add({ ...terms_cleared, strategy: { tactic: 'default' }, ms: 2000 })
   }
 
-  return {
-    instant_unsat: false,
-    attempts,
-    fallback_smtlib: red !== undefined && structural_shrink ? red.smt_cleared : states_smtlib,
-    fallback_lift: red !== undefined && structural_shrink ? red.lift_standard : { kind: 'direct' },
+  // 8. The reduced input once more, with half of the time that is left. The
+  //    usual input then has the rest.
+  if (red !== undefined && structural_shrink && red.smt_cleared().length <= MAX_INPUT_CHARS) {
+    attempts.push({ smtlib: red.smt_cleared(), strategy: { tactic: 'default' }, ms: NO_LIMIT_MS, remaining_share: 0.5, lift: red.lift_standard })
   }
+
+  return { instant_unsat: false, attempts, ...usual }
 }

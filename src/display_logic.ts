@@ -57,8 +57,8 @@ export class SingleInputLogic<ParseOutput extends {}, Associate = undefined> {
     return this.parent_block.previous_input(this)
   }
 
-  then_insert(): SingleInputLogic<ParseOutput, Associate> {
-    const next = assert_exists(this.parent_block, 'Can\'t remove if we don\'t have a parent!').insert_input_after(this)
+  then_insert(take_focus: boolean = true): SingleInputLogic<ParseOutput, Associate> {
+    const next = assert_exists(this.parent_block, 'Can\'t remove if we don\'t have a parent!').insert_input_after(this, take_focus)
     return next
   }
 
@@ -227,14 +227,20 @@ export class InputBlockLogic<ParseOutput extends {}, Associate = undefined> {
     this.inputs.watch_remove(f)
   }
 
+  // The new row takes the focus when it has no lead or its lead is focused,
+  // unless take_focus is false (rows added by set_fields).
   insert_input_after(
     lead_input?: SingleInputLogic<ParseOutput, Associate>,
+    take_focus: boolean = true,
   ): SingleInputLogic<ParseOutput, Associate> {
     const new_input = new SingleInputLogic(this)
-    if (lead_input === undefined || lead_input.is_focused.get()) {
+    const should_focus = take_focus && (lead_input === undefined || lead_input.is_focused.get())
+    // Insert first: the insert watchers put the row's element on the page, and
+    // an element that is not on the page cannot take the keyboard focus.
+    this.inputs.insert_after(lead_input, new_input)
+    if (should_focus) {
       new_input.set_focused()
     }
-    this.inputs.insert_after(lead_input, new_input)
     return new_input
   }
 
@@ -273,6 +279,10 @@ export class InputBlockLogic<ParseOutput extends {}, Associate = undefined> {
   }
 
   set_focus(input: SingleInputLogic<ParseOutput, Associate> | undefined): void {
+    if (input !== undefined && !this.inputs.has(input)) {
+      // A removed row must never become the focused one.
+      return
+    }
     const prev_focused = this.focused.get()
     if (prev_focused === input) {
       return
@@ -284,12 +294,22 @@ export class InputBlockLogic<ParseOutput extends {}, Associate = undefined> {
     input?.is_focused.set(true)
   }
 
+  // The focused row, or undefined when there is none or it has been removed.
+  private focused_in_list(): SingleInputLogic<ParseOutput, Associate> | undefined {
+    const focused = this.focused.get()
+    if (focused !== undefined && !this.inputs.has(focused)) {
+      this.focused.set(undefined)
+      return undefined
+    }
+    return focused
+  }
+
   focus_previous(): SingleInputLogic<ParseOutput, Associate> | undefined {
     if (this.inputs.size() === 0) {
       return undefined
     }
 
-    const focused = this.focused.get()
+    const focused = this.focused_in_list()
     if (focused === undefined) {
       const last = this.inputs.at(this.inputs.size() - 1)
       this.set_focus(last)
@@ -308,7 +328,7 @@ export class InputBlockLogic<ParseOutput extends {}, Associate = undefined> {
       return undefined
     }
 
-    const focused = this.focused.get()
+    const focused = this.focused_in_list()
     if (focused === undefined) {
       const first = this.inputs.at(0)
       this.set_focus(first)
@@ -326,7 +346,18 @@ export class InputBlockLogic<ParseOutput extends {}, Associate = undefined> {
     return this.inputs.size()
   }
 
-  async set_fields(fields: string[]): Promise<void> {
+  // Calls are run one after another. A row's text.set can await its display
+  // (the Evaluate rows evaluate the model), so without the queue a second call
+  // (Clear, Parse, another file) could interleave with one still running.
+  private set_fields_queue: Promise<void> = Promise.resolve()
+
+  set_fields(fields: string[]): Promise<void> {
+    const run = this.set_fields_queue.then(() => this.set_fields_now(fields))
+    this.set_fields_queue = run.catch(() => {})
+    return run
+  }
+
+  private async set_fields_now(fields: string[]): Promise<void> {
     const trimmed_fields = (fields.length === 0 ? [''] : fields).map((f) => f.trim())
     const existing_inputs = [...this.inputs]
 
@@ -344,7 +375,11 @@ export class InputBlockLogic<ParseOutput extends {}, Associate = undefined> {
       // add there's not enough!
       let last_input = this.inputs.at(this.inputs.size() - 1)
       for (const f of trimmed_fields.slice(this.inputs.size())) {
-        last_input = this.insert_input_after(last_input)
+        if (last_input !== undefined && !this.inputs.has(last_input)) {
+          // The row was removed while its text was being set.
+          last_input = this.inputs.at(this.inputs.size() - 1)
+        }
+        last_input = this.insert_input_after(last_input, false)
         await last_input.text.set(f)
       }
     }
@@ -413,7 +448,8 @@ export class BatchInputLogic<ParseOutput extends {}, Associate = undefined> {
   }
 
   async send(): Promise<void> {
-    const fields = this.text.get().split('\n')
+    // One row per line, whatever the line ending (LF, CRLF or a lone CR).
+    const fields = this.text.get().split(/\r\n|\r|\n/)
     await this.parent_block.set_fields(fields)
     this.is_synced.set(true)
   }

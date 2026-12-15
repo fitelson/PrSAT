@@ -1,6 +1,166 @@
 # PrSAT 3.1 Changelog
 
-> **Note:** This is a local build for deployment to fitelson.org.
+> **Note:** This is the changelog of the public classical PrSAT 3.1 app, kept on
+> branch `prsat-3.0` of `fitelson/PrSAT` and deployed to
+> https://fitelson.org/PrSAT/dist/.
+
+## 2026-12-15 (PrSAT 3.1 code-review fixes)
+
+Fixes for the findings of the 15 December 2026 review of the released app.
+
+### Deployment and CI
+- **https only (`public/.htaccess`):** a plain-http request for the app on fitelson.org is
+  now redirected to https. Over http the page loaded and looked ready, but the
+  browser ignores the isolation headers there, so Z3 could not run and Find
+  Model ended in a misleading exception. The redirect is skipped whenever the
+  connection, the server's configured scheme or port, or a proxy in front of
+  it (`X-Forwarded-Proto`, `X-Forwarded-Ssl`) reports https, and it applies
+  only on fitelson.org, so it should not loop and is skipped on localhost. It
+  is a 302 that nothing caches.
+- **No directory listing:** the address of the `assets/` directory answers 404.
+  It used to list every bundle ever uploaded.
+- **Headers:** `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: strict-origin-when-cross-origin` are sent. The
+  `Service-Worker-Allowed: /` header is gone: the fallback service worker
+  registers with the default scope and never needed it.
+- **Deploy script (`scripts/deploy.sh`, run by `npm run deploy`):** the build
+  is uploaded to a staging directory, checked file by file, and renamed into
+  place with `index.html` last, so the live page never names a bundle or an
+  engine file that is not on the server yet. The previous `.htaccess` and
+  `index.html` are kept as `.htaccess.previous` and `index.html.previous`.
+  The script then asks the live site for the page and the files it names. If
+  they are not served, it puts the previous `.htaccess` back at once, asks
+  again and stops with an error; if they are, it removes the superseded
+  `assets/index-*` bundles. The old script was a plain `scp -r` that wrote
+  `index.html` first and never removed anything.
+- **CI (`.github/workflows/checks.yml`):** a new "PrSAT checks" workflow runs
+  `npm ci`, lint, the build, unit tests and Chromium tests on the pushed commit, after
+  `npm run check:notes`, which fails while this changelog holds an
+  unfinished-section marker. The family-contracts workflow is unchanged.
+
+### Documentation and project webpage
+- This changelog: added the 11 December entry below; the 5 December entry now
+  says that its 15% figure was raised to 25% in PrSAT 3.1.
+- `CLAUDE.md`, `README.md` and `NOTES.md` describe PrSAT 3.1: the branch it is
+  published from, `src/solver_inputs.ts`, which input gets the rest of the time
+  limit, Z3 5.5.0, and CI on push only (there is no daily run).
+- Webpage (`webpage/index.html`): the syntax reference now lists the
+  biconditional, `⊤`/`⊥`, indexed letters and the `P(` spelling, and states
+  associativity, the number forms, `x^0 = 1`, that comparisons do not chain,
+  how a conditional or biconditional treats an undefined term, and the limits
+  (12 letters, 256-term chains, power expansion). In-page navigation no
+  longer leaves the section heading under the sticky bar. Link, badge and
+  button colours meet WCAG AA contrast. On a narrow screen the syntax tables
+  scroll sideways and no longer break expressions across lines. Links to
+  fitelson.org use https. The clique-decomposition figure reads "8–28
+  variables", as in this changelog.
+
+### Solver and model evaluation
+
+- Reductions now recognize 0, 1 and constant bounds from the exact input
+  digits. In particular, `Pr(A) = 0.99999999999999999` is satisfiable, and
+  multiplying a positive probability by `1.00000000000000000001` changes it.
+- Bounded fraction clearing, balanced sums, cached event sets and earlier
+  size checks reduce the work done before solving. A large optional
+  transformation can be skipped without changing the original constraints.
+- Term coordinates are available after a structural reduction. Up to 64
+  states, one short attempt also uses the original basis. This restores a
+  fast solution for a six-letter chain of conditional probabilities.
+- Short attempts account for elapsed time. The deep sum-sign attempts and
+  a longer reduced attempt have separate budgets. The final fallback uses
+  the classic input with Z3's default solver. Cached tactics are separated
+  by parameter set so one strategy cannot change another's variable order.
+- When exact rational arithmetic disproves a lifted model, the solver
+  discards it and goes directly to the classic input. This check can be
+  inconclusive, for example with algebraic numbers.
+- The time limit includes preparation and reading the model. An expired
+  limit, a cancellation and a solver failure have separate messages. Z3
+  restarts after a worker failure or a fatal WebAssembly error.
+- On cancellation or restart, the previous worker pool and pending timers
+  are released. The browser loader uses Emscripten's postMessage mailbox
+  on the page to avoid keeping abandoned heaps alive. The WebAssembly
+  binary is unchanged. A failed load can be retried without losing rows.
+- Evaluate runs exact simplification in a worker with a two-second limit.
+  It reports a timeout or an undecided expression separately from false.
+  Unevaluated algebraic expressions in the table use readable root notation.
+
+### Input and display
+
+- Exponents are checked against the typed digits. Excessive powers, very
+  deep arithmetic and letter indices above the safe integer range are
+  rejected. Column order is independent of the browser language.
+- Spaces around constraints are accepted. The help explains how to write
+  multiple comparisons and how the connectives treat undefined terms.
+  The existing semantics are unchanged.
+- Browser-restored rows, Regular and Timeout are read back before a solve.
+  Keyboard focus follows row insertion and deletion. Multiline pastes and
+  old-style line endings are handled, and an empty batch preserves the rows.
+- Decimal approximations of rationals and quadratic roots use integer
+  arithmetic. Large tables defer their translated view and report when
+  an image would exceed the canvas limit. Results are announced to screen
+  readers, controls have labels and tables scroll on narrow screens.
+
+### Regression coverage
+
+- Run the page solver on the 51 benchmark problems in both Regular modes
+  and compare its verdicts with the recorded results. Compare the page
+  solver and classic solver on examples and seeded conditional chains.
+- Independently sum the displayed states and check the original constraints
+  in targeted rational and quadratic cases, including the eliminated row.
+  Exercise one-sided attempts, fallback, tactic isolation and failure recovery.
+- Chromium tests cover restored forms, row editing, retries, exact values,
+  Regular-only contradictions, all rows of an eight-state model and Evaluate.
+
+## 2026-12-11 (PrSAT 3.1: denominator cancellation, sum-sign case split, page wording)
+
+> Implemented with **Gemini 4 Neon**. This entry was written on 2026-12-15 from
+> the six commits of 11 December (`814ecc6`, `44f67c8`, `8f6805b`, `c5b3dbf`,
+> `5918167`, `7df79ee`) and the code; they were released without an entry.
+
+### Solver (`src/solver_inputs.ts`, `src/z3_integration.ts`)
+- **Exact denominator cancellation (`44f67c8`):** when a comparison is cleared
+  of fractions, a quotient of two fractions now drops the denominator factors
+  the two share before cross-multiplying, so `(a/c) / (b/c)` is cleared as
+  `a/b`. This halves the polynomial degree for ratio measures such as the
+  Kemeny–Oppenheim measure. The same commit adds a generalized form of
+  projective scaling to the reduced encoding, for problems with a
+  known-positive state that are not strictly homogeneous.
+- **UNSAT-only sum-sign case split (`44f67c8`):** for a top-level comparison
+  between a constant and a sum (or average) of 2 to 16 terms, at least two of
+  which contain a ratio or a conditional probability. If the sum is above the
+  bound, some summand is above the bound divided by the number of summands;
+  the same holds for the other comparisons, and an equation is split in both
+  directions. The app builds one relaxed problem per summand and reports
+  UNSAT only if every one of them is UNSAT. A relaxed problem that is SAT or
+  undecided is never used as an answer, so SAT verdicts and models still come
+  from the other attempts.
+- **Unused-bucket zeroing without Regular (`c5b3dbf`):** when Regular is off,
+  the reduction has a single group of letters, every cleared constraint is
+  homogeneous, and a top-level comparison contains a conditional probability,
+  the merged states ("buckets") that no term mentions are set to 0. In the
+  same commit a probability that covers every remaining bucket is replaced by
+  1, each branch of a case split gets a share of the time its group has left,
+  and a second, longer round of the case split was added.
+- **Time budget as released:** the short attempts together are scaled to at
+  most 25% of the time limit. That share was 15% on 5 December and became 25%
+  with the PrSAT 3.1 release of 10 December. The longer case-split round is
+  outside that share: each of its groups (one, or two for an equation) may
+  use up to 25% of the time then remaining, and at most 9 s. The final
+  attempt gets what is left. It is the usual one-variable-per-state input only
+  when no reduction applies; for a linear problem, or one the reductions
+  shrink, it is the reduced input.
+- Regression tests for the coherence theorems with and without Regular, and
+  for SAT models on mixed-sign and nonzero-bound sums of ratios
+  (`src/wrapped_solver.spec.ts`).
+
+### Page wording
+- App header: the subtitle is again "For more information regarding syntax,
+  usage, etc., see the official PrSAT 3.1 webpage." (`814ecc6`), and the
+  sentence linking to the video demo was removed from the header and from the
+  webpage (`5918167`).
+- Webpage: "What's New in PrSAT 3.1" names the denominator cancellation and
+  the sum-sign case split (`8f6805b`); the section moved to the bottom of the
+  page, collapsed, and the Mathematica section was removed (`7df79ee`).
 
 ## PrSAT 3.1 (2026-12-10)
 
@@ -41,6 +201,8 @@
   usual input can answer, and only in the last 15% of the limit, now reaches
   the limit. Problems the usual input answers almost at once can take up to
   about 2 s longer, while the attempts run first.
+  (Since PrSAT 3.1 the share is 25%: see the 11 December entry. Since the
+  15 December fixes the final attempt is again always the usual input.)
 - Translated constraints, "Save translated constraints" and "Save SMTLIB input"
   are unchanged: they show and save the usual input, also when another input
   gave the answer.
